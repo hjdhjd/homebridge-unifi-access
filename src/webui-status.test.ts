@@ -18,6 +18,7 @@ import { GATE_DOOR_LOCK_RELAY, ROOT_ID, configRows, doorsTopology, gatePort, gat
 import type { StatusContextController, StatusContextRequest, StatusFeedClient, StatusFeedHubHandle } from "./webui-status.ts";
 import type { StatusEvent, StatusRow } from "homebridge-plugin-utils";
 import assert from "node:assert/strict";
+import { formatSeconds } from "homebridge-plugin-utils";
 import { settle } from "homebridge-plugin-utils/testing";
 import test from "node:test";
 
@@ -30,8 +31,10 @@ const SERIAL_TWO = "AABBCCDDEE02";
 // The controller address every fixture's registry entry carries.
 const ADDRESS = "192.0.2.10";
 
-// The controller uptime, in seconds, that renders as "127.6 day" under the library's day tier - the row's fixed arithmetic input.
+// The controller uptime, in seconds - the row's fixed arithmetic input - and the uptime row's value for it. The value comes from the library's own duration
+// formatting, so the library owns the spelling and the rows assert only that the controller's uptime reaches them through that formatting.
 const CONTROLLER_UPTIME = 11023200;
+const CONTROLLER_UPTIME_ROW = formatSeconds(CONTROLLER_UPTIME);
 
 // How many macrotask boundaries an arm crosses before reading a dispatched frame. The observe loops register and drain entirely on the microtask queue, so one
 // settle turn crosses the whole cascade; the second turn is a deliberate margin against a macrotask hop the dispatch chain might gain.
@@ -491,7 +494,7 @@ test("the row policy answers a reader its access methods row alone and the API a
   store.applyRefreshDocuments({ controller: { host: { uptime: CONTROLLER_UPTIME } } as unknown as AccessControllerConfig,
     topology: doorsTopology([{ devices: [record], id: "door1" }]) });
   assert.deepEqual(idValues(composeStatusRows({ capabilities: { mode: "dual", official: true }, kind: "controller", state: store.snapshot() })),
-    [ [ "api", "Credentials + API token" ], [ "uptime", "127.6 day" ] ]);
+    [ [ "api", "Credentials + API token" ], [ "uptime", CONTROLLER_UPTIME_ROW ] ]);
 });
 
 test("the access methods row states what the record's configuration rows say, in the catalog's own order", () => {
@@ -1458,7 +1461,7 @@ test("a controller-as-device view resolves only through the controllerSerial rou
 
   // The pushed snapshot is where the whole path is observed at once: the call site reads the capabilities off the serving client, the derivation renders them, and
   // the row reaches the panel ahead of the uptime row. A call site that composed a controller view without the client's mode cannot produce this frame.
-  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "api", "Credentials" ], [ "uptime", "127.6 day" ] ]);
+  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "api", "Credentials" ], [ "uptime", CONTROLLER_UPTIME_ROW ] ]);
 });
 
 test("a controller-as-device view renders a token the controller refused from the serving client's own capability map", async () => {
@@ -1484,7 +1487,7 @@ test("a controller-as-device view renders a token the controller refused from th
   const answer = forSerial(frames, "AABBCC000099");
 
   assert.deepEqual(answer.map((frame) => frame.kind), [ "connecting", "snapshot", "availability" ]);
-  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "api", "Credentials (API token not accepted)" ], [ "uptime", "127.6 day" ] ],
+  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "api", "Credentials (API token not accepted)" ], [ "uptime", CONTROLLER_UPTIME_ROW ] ],
     "the snapshot the panel receives names the credentials the connection runs on and says the token was not accepted");
 });
 
