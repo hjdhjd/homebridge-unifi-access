@@ -2450,9 +2450,9 @@ export class AccessHub extends AccessDevice {
       return true;
     }
 
-    /* Every other door, a UA Gate's pedestrian door among them, takes the lock-rule path every lock surface shares: a plain momentary unlock on the default
-     * settings, and a lock rule otherwise. Its handle addresses its own door, and Access reports its lock back over the door-state rail. A garage door opener on
-     * this hardware is the momentary pulse instead.
+    /* Every other door, a UA Gate's pedestrian door among them, takes the lock-rule path every lock surface shares: a plain momentary unlock when it is unlocked
+     * on the default settings, and a lock rule for every other command. Its handle addresses its own door, and Access reports its lock back over the door-state
+     * rail. A garage door opener on this hardware is the momentary pulse instead.
      */
     const target = this.#resolveDoorCommand(action);
 
@@ -2465,19 +2465,7 @@ export class AccessHub extends AccessDevice {
     // already returned.
     const decision = lockCommandRule({ delayInterval: this.lockDelayInterval, isLocking });
 
-    /* A relock is only ours to make where the relay carries a rule to reset, so a door on the default settings is told so rather than left to wonder. A garage door
-     * opener never arrives here at all, its writes being the momentary pulse...this is the lock accessory's own refusal. It follows the preamble, so a door that
-     * carries no control surface is refused for the reason a user can act on rather than for its relay settings.
-     */
-    if(decision.kind === "refuse") {
-
-      this.log.error("Unable to manually relock the %s because the lock relay is on its default settings. " +
-        "Set a lock delay interval for this door to relock it from HomeKit.", target.doorName);
-
-      return false;
-    }
-
-    // Execute the action the policy decided on: an unconfigured delay issues the plain momentary unlock, and every other decision goes as a lock rule.
+    // Execute the action the policy decided on: an unconfigured delay's unlock is the plain momentary unlock, and every other decision goes as a lock rule.
     return this.#dispatchDoorCommand(target, hub => (decision.kind === "unlock") ? this.#dispatchUnlock(hub) : hub.setLockRule(decision.rule));
   }
 

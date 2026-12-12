@@ -872,8 +872,8 @@ test("doorRole answers the vehicle gate for a UA Gate's port 1 door, whole or sp
 
 test("lockCommandRule maps every configured interval onto the verb that expresses it", () => {
 
-  // A door left on the default has no rule governing it, so there is nothing a relock could act on and the command is refused outright.
-  assert.deepEqual(lockCommandRule({ delayInterval: undefined, isLocking: true }), { kind: "refuse" });
+  // A door left on the default has no schedule of ours to reset, so locking it is the rule that locks it at once.
+  assert.deepEqual(lockCommandRule({ delayInterval: undefined, isLocking: true }), { kind: "rule", rule: { type: "lock_now" } });
 
   // The same door unlocking is the plain momentary unlock, which relocks on the door's own default rather than on any rule of ours.
   assert.deepEqual(lockCommandRule({ delayInterval: undefined, isLocking: false }), { kind: "unlock" });

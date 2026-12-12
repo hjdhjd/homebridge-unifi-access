@@ -3150,20 +3150,33 @@ test("a refused pulse puts a door hub's opener back", async () => {
 
 });
 
-test("a door hub's lock accessory still refuses a manual relock at the default settings", async () => {
+test("a door on its default settings locks at once through the lock_now rule, from its lock accessory, its MQTT topic and its lock automation trigger", async () => {
 
-  const hub = makeHub();
+  const hub = makeHub({ options: ["Enable.Hub.Lock.Trigger"] });
   const tile = lockService(hub);
 
-  // A door the controller reports unlocked, so the relock below is a genuine state change rather than a sync from an event.
+  // A door the controller reports unlocked, so the lock below is a genuine state change rather than a sync from an event.
   hub.setDoorState({ dps: "none", location_id: MAIN_DOOR, lock: "unlock" });
   hub.hub.refreshDoorState();
 
   await writeLock(tile, Characteristic.LockTargetState.SECURED);
+  await hub.mqttSet("lock", "true");
+  await settle();
+  await triggerSet(switchService(hub, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On), false);
 
-  assert.deepEqual(hub.commands, [], "the relock is refused before any command is dispatched");
-  assert.ok(hub.errors.some(line => line.includes("Unable to manually relock the door because the lock relay is on its default settings. " +
-    "Set a lock delay interval for this door to relock it from HomeKit.")), "the refusal says why the door cannot be relocked");
+  // Each surface sends the rule on the door's own handle, and nothing is refused.
+  const lockNow = { options: undefined, rule: { type: "lock_now" }, verb: "setLockRule" };
+
+  assert.deepEqual(hub.commands, [ lockNow, lockNow, lockNow ]);
+  assert.deepEqual(hub.errors, []);
+
+  // The gate's pedestrian door is a door like any other, so it locks the same way on its own handle rather than closing.
+  const door = makePedestrianDoor();
+
+  await door.mqttSet("lock", "true");
+  await settle();
+
+  assert.deepEqual(door.commands, [lockNow]);
 });
 
 test("a UA Gate's lock accessory closes the gate and reads secured afterward, whatever lock Access then streams for the gate", async () => {

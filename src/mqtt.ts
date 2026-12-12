@@ -35,8 +35,8 @@ export const mqttTopics = mqttTopicCatalog({
   lock: { devices: ["allHubs"], get: "`true` will trigger a publish event of the current lock state.", group: DOOR_GROUP, label: "lock",
     publish: "`true` when locked, `false` when unlocked. Access reports no lock state for a UA Gate's vehicle gate, so its value is the plugin's own unlock window: " +
       "`false` from an unlock until the gate is closed or its travel time has run, and `true` otherwise.",
-    set: "`true` to lock, `false` to unlock. A UA Gate's vehicle gate locks by closing. On every other door, locking requires a configured lock delay interval - a " +
-      "door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.", topic: "lock" },
+    set: "`true` to lock, `false` to unlock. A UA Gate's vehicle gate locks by closing. Every other door locks at once, or returns to its schedule when a lock " +
+      "delay interval is configured.", topic: "lock" },
   rel: { devices: ["hub"], group: DOOR_GROUP, label: "remote release", publish: "`true` when open, `false` when closed. The remote release sensor.", topic: "rel" },
   ren: { devices: ["hub"], group: DOOR_GROUP, label: "request to enter", publish: "`true` when open, `false` when closed. The request to enter sensor.", topic: "ren" },
   rex: { devices: [ "ultra", "hub", "hubDoorMini" ], group: DOOR_GROUP, label: "request to exit",

@@ -115,7 +115,7 @@ The topics that `homebridge-unifi-access` subscribes to are:
 | `doorbell/get`  | Hub with a doorbell                                                                                    | `true` will trigger a publish event of the current doorbell ring status.
 | `dps/get`       | Access Enterprise hub doors, UA Gate doors, UA Hub, UA Hub Door Mini, UA Retrofit Hub doors, UA Ultra  | `true` will trigger a publish event of the current door position sensor state.
 | `lock/get`      | All hubs                                                                                               | `true` will trigger a publish event of the current lock state.
-| `lock/set`      | All hubs                                                                                               | `true` to lock, `false` to unlock. A UA Gate's vehicle gate locks by closing. On every other door, locking requires a configured lock delay interval - a door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.
+| `lock/set`      | All hubs                                                                                               | `true` to lock, `false` to unlock. A UA Gate's vehicle gate locks by closing. Every other door locks at once, or returns to its schedule when a lock delay interval is configured.
 
 <!-- MQTT SUBSCRIBED:END -->
 

@@ -87,11 +87,10 @@ export type AccessLoginOutcome = "disabled" | "reporting" | "unavailable";
 
 /* What a lock command should carry. A discriminated union rather than a nullable rule, so a caller cannot reach for a rule in a case that produced none:
  *
- *   - `refuse`: nothing can relock this door, because no rule governs it in the first place.
  *   - `unlock`: the plain momentary unlock, which relocks on the door's own default.
- *   - `rule`: the temporary locking rule to establish.
+ *   - `rule`: the lock rule to establish.
  */
-export type LockCommandDecision = { kind: "refuse" } | { kind: "rule"; rule: AccessLockRule } | { kind: "unlock" };
+export type LockCommandDecision = { kind: "rule"; rule: AccessLockRule } | { kind: "unlock" };
 
 /* What to do about this controller's webhook registration, given what the controller already holds at our path:
  *
@@ -1127,12 +1126,12 @@ export function dpsSensorEligible(options: { device: AccessStateDevice; entry: A
  * What a lock or unlock command should carry, given how the user configured the door's lock delay.
  *
  * The mapping is total over its whole input space, so the safety of a lock command is owned here, where it is tested, rather than resting on a guard somewhere
- * else. A door left on the default has no rule governing it at all: unlocking it is the momentary unlock, and asking to relock it is asking for something no rule
- * can express, which is refused. Once an interval is configured, locking resets the door to its own schedule, an interval of zero is an unlock with no end, and any
- * other interval holds the door unlocked for exactly that many MINUTES.
+ * else. A door left on the default has no rule governing it at all: unlocking it is the momentary unlock, and locking it is the `lock_now` rule, which locks the
+ * door at once. Once an interval is configured, locking resets the door to its own schedule, an interval of zero is an unlock with no end, and any other interval holds
+ * the door unlocked for exactly that many MINUTES.
  *
- * All three verbs this produces - `reset`, `keep_unlock`, and `custom` - are expressible on the Access application's own endpoint, so the mapping needs no official
- * API path and works on a credential-only client.
+ * Every verb this produces is expressible on the Access application's own endpoint for the door the hub's handle drives, so the mapping needs no official API path
+ * and works on a credential-only client.
  *
  * The interval arriving here is the hub's already-normalized configuration reading: a negative configured value is clamped to `undefined` where the option is read,
  * so the domain is a non-negative whole number or nothing at all. That is stated rather than re-validated, so there is one place the normalization lives.
@@ -1147,10 +1146,10 @@ export function lockCommandRule(options: { delayInterval: number | undefined; is
 
   const { delayInterval, isLocking } = options;
 
-  // A door on the default momentary unlock has no rule to act on, so a relock has nothing it could ask for.
+  // A door on the default momentary unlock has no schedule of ours to reset, so locking it asks Access to lock it at once.
   if(delayInterval === undefined) {
 
-    return isLocking ? { kind: "refuse" } : { kind: "unlock" };
+    return isLocking ? { kind: "rule", rule: { type: "lock_now" } } : { kind: "unlock" };
   }
 
   // Locking under any configured interval puts the door back on its own schedule, which is what locks it now.
