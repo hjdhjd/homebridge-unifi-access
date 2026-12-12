@@ -12,7 +12,7 @@
 /* eslint-disable camelcase */
 import { ACCESSORY_SAVE_WINDOW_MS, FeatureOptions, HAPStatus, Perms, ServiceEventTypes, mqttGetTopic, mqttSetTopic, setAccessoryName,
   setServiceName } from "homebridge-plugin-utils";
-import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT, ACCESS_WEBHOOK_EVENT_PREFIX } from "../controller/events.ts";
+import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT, ACCESS_WEBHOOK_EVENT_PREFIX, ACCESS_WIRED_DOORBELL_RING_EVENT } from "../controller/events.ts";
 import { ACCESS_WEBHOOK_EVENTS, ACCESS_WEBHOOK_EVENT_LIST, PLATFORM_NAME, PLUGIN_NAME } from "../settings.ts";
 import { AccessAbortedError, AccessApiError, AccessCapabilityError, AccessClient, AccessDeclinedError, createStateStore } from "unifi-access";
 import type { AccessDeviceEntryConfig, AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessHub as AccessHubProjection,
@@ -6093,7 +6093,85 @@ test("each door of a hub driving several rings the doorbell reader placed at its
   await ring(unplaced);
 
   assert.deepEqual(unplaced.rings, [], "a door with no reader placed at it rings none, though its sibling has one");
-  assert.deepEqual(unplaced.errors, [LOG_PREFIX + "Unable to ring the doorbell: no doorbell-capable reader is connected to this hub."]);
+  assert.deepEqual(unplaced.errors, [LOG_PREFIX + "Unable to ring the doorbell: no doorbell-capable reader is placed at this door."],
+    "and says the reader is missing from this door rather than from the hub its sibling's reader hangs off");
+});
+
+// A wired doorbell's ring, in the shape a reader's ring takes with the members an arm varies laid over it, under the name a wired ring arrives by.
+function wiredRing(fields: Record<string, unknown> = {}): AccessEventPacket {
+
+  return { data: { channel: "ring", connected_uah_id: HUB_ID, device_id: HUB_ID, door_guard_ids: [], door_id: MAIN_DOOR, request_id: "wired-1", ...fields },
+    event: ACCESS_WIRED_DOORBELL_RING_EVENT, event_object_id: HUB_ID } as unknown as AccessEventPacket;
+}
+
+test("a wired doorbell rings the door it names through the doorbell path, ends on the same cancel, and reaches the hub once whichever names the rail emits it under",
+  async () => {
+
+    const harness = makeHub({ options: [ "Enable.Hub.Doorbell.Trigger", "Enable.Log.Debug" ] });
+    const press = doorbellService(harness).getCharacteristic(Characteristic.ProgrammableSwitchEvent);
+    const trigger = switchService(harness, AccessReservedNames.SWITCH_DOORBELL_TRIGGER);
+
+    harness.accessory.clearObservations();
+
+    // The rail emits one packet under its name and under the identity it names, and the general handler keeps no case for the name, so the ring lands once.
+    const ring = wiredRing({ connected_uah_id: "another-hub" });
+
+    harness.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, ring);
+    harness.emit(HUB_ID, ring);
+
+    // The door it names is the whole of its ownership, so a hub identity naming some other hardware does not keep it from this door.
+    assert.deepEqual(eventsFrom(harness.accessory, press), [Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS], "the ring reaches HomeKit once");
+    assert.equal(trigger.getCharacteristic(Characteristic.On).value, true, "the trigger switch mirrors the ring");
+    assert.deepEqual(topicPayloads(harness, "doorbell"), ["true"]);
+    assert.equal(lineCount(harness, "Doorbell ring detected."), 1);
+
+    harness.emit("access.remote_view.change", { data: { remote_call_request_id: "wired-1" }, event: "access.remote_view.change" });
+
+    assert.equal(trigger.getCharacteristic(Characteristic.On).value, false, "the reader's cancel ends a wired ring too");
+    assert.deepEqual(topicPayloads(harness, "doorbell"), [ "true", "false" ]);
+    assert.equal(lineCount(harness, "Doorbell ring cancelled."), 1);
+
+    // A ring at another door, and one naming no door, ring nothing here, and the second is said at debug.
+    harness.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, wiredRing({ door_id: "another-door" }));
+    harness.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, wiredRing({ door_id: undefined }));
+
+    assert.deepEqual(eventsFrom(harness.accessory, press), [Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS], "neither rings HomeKit");
+    assert.deepEqual(harness.debugs.filter(line => line.includes("Wired doorbell ring")), [LOG_PREFIX + "Wired doorbell ring ignored: it names no door."]);
+
+    // A ring arriving with no request id still rings, and leaves nothing standing that no cancel could end.
+    harness.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, wiredRing({ request_id: undefined }));
+
+    assert.equal(eventsFrom(harness.accessory, press).length, 2, "the ring with no request id reaches HomeKit");
+    assert.equal(lineCount(harness, "Doorbell ring detected."), 2);
+    assert.equal(trigger.getCharacteristic(Characteristic.On).value, false, "and leaves the trigger off");
+    assert.equal(await triggerGet(trigger.getCharacteristic(Characteristic.On)), false, "with no ring held for a cancel to end");
+    assert.deepEqual(topicPayloads(harness, "doorbell"), [ "true", "false", "true" ], "while the ring itself is still published");
+
+    // A hub that carries no doorbell takes no wired ring, even one naming its door.
+    const bellless = makeHub({ record: testHub({ capabilities: ["is_hub"] }) });
+
+    bellless.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, wiredRing());
+
+    assert.deepEqual([ topicPayloads(bellless, "doorbell"), bellless.lines ], [ [], [] ]);
+  });
+
+test("each door of a hub driving several takes only the wired ring naming its own door", () => {
+
+  const { first, second } = makeHubDoors();
+
+  for(const harness of [ first, second ]) {
+
+    harness.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, wiredRing({ door_id: SECOND_DOOR }));
+  }
+
+  assert.deepEqual([ lineCount(first, "Doorbell ring detected."), lineCount(second, "Doorbell ring detected.") ], [ 0, 1 ], "the sibling door takes nothing");
+
+  for(const harness of [ first, second ]) {
+
+    harness.emit(ACCESS_WIRED_DOORBELL_RING_EVENT, wiredRing());
+  }
+
+  assert.deepEqual([ lineCount(first, "Doorbell ring detected."), lineCount(second, "Doorbell ring detected.") ], [ 1, 1 ], "and the main door takes its own");
 });
 
 test("the doorbell trigger switch rings and cancels through the official API and settles back onto the ring the controller reports", async () => {

@@ -2,10 +2,10 @@
  *
  * hub.ts: Unified hub and reader device class for UniFi Access.
  */
-import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT } from "../controller/events.ts";
+import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT, ACCESS_WIRED_DOORBELL_RING_EVENT } from "../controller/events.ts";
 import { ACCESS_GARAGE_TRANSITION_DURATION, ACCESS_UNLOCK_ACTOR, ACCESS_WEBHOOK_EVENTS } from "../settings.ts";
 import { AccessAbortedError, AccessCapabilityError, AccessClient, AccessDeclinedError, accessMethodStates, deviceAccessMethodStates, gateSetup, isHub,
-  isReader, isTamperCapable, tamperState, terminalInput } from "unifi-access";
+  isReader, isTamperCapable, isWiredDoorbellRing, tamperState, terminalInput } from "unifi-access";
 import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessGateSetup, AccessHub as AccessHubProjection, AccessMethod,
   AccessOfficialDoorEntryMethod, AccessOfficialDoorUnlockActor, AccessStateDevice, AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
 import type { CharacteristicValue, Service } from "homebridge";
@@ -545,6 +545,12 @@ export class AccessHub extends AccessDevice {
      * packet handler leaves this event alone, which is what keeps the rail's second emission under this hub's own identity from being a second delivery.
      */
     this.registerListener(ACCESS_REMOTE_UNLOCK_EVENT, (packet) => this.handleRemoteUnlock(packet));
+
+    /* Every hub subscribes to wired doorbell rings by event name for the same reason. Which identity the rail emits a wired ring under is unsettled, since no
+     * capture holds one, so the ring is taken by its name, ownership is settled at delivery from the door it names, and the general packet handler leaves the name
+     * alone, which keeps a second emission under this hub's own identity from being a second ring.
+     */
+    this.registerListener(ACCESS_WIRED_DOORBELL_RING_EVENT, (packet) => this.handleDoorbellRing(packet));
 
     /* State this device's availability once adoption is complete. Neither trigger that restates it reaches a device at adoption: the record loop yields on the first
      * change after it starts rather than on the record it starts from, and the controller's connection observer walks on a transition alone, so a device adopted
@@ -1479,7 +1485,7 @@ export class AccessHub extends AccessDevice {
 
             if(readerId === null) {
 
-              this.log.error("Unable to %s the doorbell: no doorbell-capable reader is connected to this hub.", action);
+              this.log.error("Unable to %s the doorbell: no doorbell-capable reader is %s.", action, this.#perDoor ? "placed at this door" : "connected to this hub");
 
               break;
             }
@@ -1974,6 +1980,38 @@ export class AccessHub extends AccessDevice {
     const doorId = ring.door_id ?? this.controller.client.state.snapshot().devices.get(ring.device_id)?.location_id;
 
     return (doorId !== undefined) && this.#ownsDoor(doorId);
+  }
+
+  /* Whether a doorbell ring is this door's to answer. A reader's ring names the hub its reader hangs off, and on a door of a hub driving several the ring's door
+   * or its reader's placement settles which door. A wired doorbell's ring is owned by the door it names alone: which hardware it names is unsettled, since no capture
+   * holds one, while the door is what the controller's own web interface answers it by. A wired ring naming no door belongs to no door, so it is said at debug and
+   * dropped. A ring of any kind reaches a hub carrying the doorbell capability and no other.
+   *
+   * @param eventName - The name the ring arrived under.
+   * @param ring      - The hub, door and reader the ring names.
+   *
+   * @returns Whether the ring is this door's.
+   */
+  #ringOwned(eventName: string, ring: { connected_uah_id: string; device_id: string; door_id?: string }): boolean {
+
+    if(!this.hasCapability("door_bell")) {
+
+      return false;
+    }
+
+    if(!isWiredDoorbellRing(eventName)) {
+
+      return (ring.connected_uah_id === this.#hubId) && this.#ringsThisDoor(ring);
+    }
+
+    if(ring.door_id === undefined) {
+
+      this.log.debug("Wired doorbell ring ignored: it names no door.");
+
+      return false;
+    }
+
+    return this.#ownsDoor(ring.door_id);
   }
 
   /* Whether a remote unlock is about the door this hub drives.
@@ -3064,18 +3102,13 @@ export class AccessHub extends AccessDevice {
     return true;
   }
 
-  // Handle doorbell ring events.
+  // Handle doorbell ring events, a reader's and a wired doorbell's alike, which differ only in how a ring is owned.
   private handleDoorbellRing(packet: AccessEventPacket): void {
 
     // Classify once at the head and read the typed payload from there. The classifier is pure and total, so a packet that isn't a ring simply doesn't match.
     const event = AccessClient.classifyPacket(packet);
 
-    if(event?.kind !== "doorbellRing") {
-
-      return;
-    }
-
-    if((event.payload.connected_uah_id !== this.#hubId) || !this.hasCapability("door_bell") || !this.#ringsThisDoor(event.payload)) {
+    if((event?.kind !== "doorbellRing") || !this.#ringOwned(packet.event, event.payload)) {
 
       return;
     }
@@ -3098,14 +3131,21 @@ export class AccessHub extends AccessDevice {
       return;
     }
 
-    this.doorbellRingRequestId = event.payload.request_id;
-
     // Trigger the doorbell event in HomeKit.
     findService({ accessory: this.accessory, serviceType: this.hap.Service.Doorbell })?.getCharacteristic(this.hap.Characteristic.ProgrammableSwitchEvent)
       ?.sendEventNotification(this.hap.Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS);
 
-    // Update our doorbell trigger, if needed.
-    this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_DOORBELL_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On, true);
+    /* A ring stands until the cancel naming its request id ends it, and the trigger switch and the doorbell get mirror it while it does. The id is declared required,
+     * but the library admits a ring on its channel and reader alone and no capture holds a wired ring's members, so a ring arriving with none still rings and
+     * leaves nothing standing that no cancel could end.
+     */
+    if(typeof event.payload.request_id === "string") {
+
+      this.doorbellRingRequestId = event.payload.request_id;
+
+      // Update our doorbell trigger, if needed.
+      this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_DOORBELL_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On, true);
+    }
 
     // Publish to MQTT, where the doorbell HomeKit shows exists.
     this.#publishTopic({ key: "doorbell", payload: "true" });

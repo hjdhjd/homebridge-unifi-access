@@ -20,6 +20,12 @@ export const ACCESS_DEVICE_UPDATE_EVENT = "access.data.device.update";
  */
 export const ACCESS_REMOTE_UNLOCK_EVENT = "access.data.device.remote_unlock";
 
+/* The controller's name for a ring from a doorbell wired to a hub. unifi-access exports no event names, so it is stated here, once, for the registration every hub
+ * makes by name. Which name a ring arrived under is read through unifi-access's own check rather than compared against this constant, so the library stays the one
+ * authority on what a wired ring is.
+ */
+export const ACCESS_WIRED_DOORBELL_RING_EVENT = "access.hw.door_bell";
+
 /* The prefix every webhook delivery is emitted under.
  *
  * The two channels share names: `access.door.unlock` is a delivery this plugin consumes and a frame the notification socket also sends, and the two carry entirely
