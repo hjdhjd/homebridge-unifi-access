@@ -485,7 +485,8 @@ const NETWORK_UNREACHABLE = new AccessNetworkError("Network unreachable.", { cod
 const NETWORK_REFUSED = new AccessNetworkError("The controller refused the connection.", { code: "ECONNREFUSED" });
 
 // The report a bare rate limit earns, its reason spelled out as the text a user reads rather than derived from the error it formats.
-const RATE_LIMIT_REPORT: ConnectFailure = { level: "warning", reason: "The UniFi Access controller answered the request with HTTP status 429", type: "rate-limit" };
+const RATE_LIMIT_REPORT: ConnectFailure = { key: "rate-limit", level: "warning", reason: "The UniFi Access controller answered the request with HTTP status 429",
+  type: "rate-limit" };
 
 // A controller not ready yet to serve a request, in the same status error a rate limit arrives in, which refuses nothing.
 const NOT_READY = new AccessRequestError("The UniFi Access controller answered the request with HTTP status 503.", { statusCode: 503 });
@@ -654,7 +655,8 @@ test("the connect retry policy reports every retried failure with its reason, it
     assert.equal(shouldRetry(failure), true);
   }
 
-  assert.deepEqual(reports, [ RATE_LIMIT_REPORT, RATE_LIMIT_REPORT, { level: "warning", reason: "The controller refused the connection", type: "refused" } ]);
+  assert.deepEqual(reports, [ RATE_LIMIT_REPORT, RATE_LIMIT_REPORT,
+    { key: "refused", level: "warning", reason: "The controller refused the connection", type: "refused" } ]);
 
   // The negative control: the same policy with no callback retries identically, so reporting is an addition to the verdict and never a change to it.
   assert.equal(createConnectRetryPolicy().shouldRetry(NETWORK_REFUSED), true);
@@ -721,11 +723,33 @@ const CONNECT_READINGS: readonly (readonly [ string, unknown, ConnectFailure["le
 
 for(const [ label, failure, level, type ] of CONNECT_READINGS) {
 
+  // None of these names a refusal's reason, so each is keyed by its type alone.
   test("a connect failure reads as the person reading the log needs it: " + label, () => {
 
-    assert.deepEqual(connectFailureReading(failure), { level, type });
+    assert.deepEqual(connectFailureReading(failure), { key: type, level, type });
   });
 }
+
+test("a refused sign-in naming its reason is keyed by the reason's code as well as its type, bare or in a document read, and every other failure keeps its type", () => {
+
+  const reason = (code: string): { signInReason: { code: string; message: string } } => ({ signInReason: { code, message: "The controller's words." } });
+  const identity = new AccessAuthError("The username or password was refused.", reason("AUTHENTICATION_FAILED_INVALID_CREDENTIALS"));
+  const privilege = new AccessAuthorizationError("This account has no access to the console.", reason("AUTHENTICATION_FAILED_NO_ACCESS"));
+
+  assert.deepEqual(connectFailureReading(identity), { key: "refused-identity:AUTHENTICATION_FAILED_INVALID_CREDENTIALS", level: "error", type: "refused-identity" });
+  assert.deepEqual(connectFailureReading(fetchFailure(identity)),
+    { key: "refused-identity:AUTHENTICATION_FAILED_INVALID_CREDENTIALS", level: "error", type: "refused-identity" }, "the code is read through the wrapper");
+  assert.deepEqual(connectFailureReading(privilege), { key: "refused-privilege:AUTHENTICATION_FAILED_NO_ACCESS", level: "error", type: "refused-privilege" });
+
+  // Each reason is a key of its own, and the policy reports the key it read with each failure.
+  const reports: ConnectFailure[] = [];
+  const { shouldRetry } = createConnectRetryPolicy({ onFailure: (report: ConnectFailure): void => void reports.push(report) });
+
+  shouldRetry(identity);
+  shouldRetry(new AccessAuthError("The console has no internet connection.", reason("CONSOLE_OFFLINE")));
+
+  assert.deepEqual(reports.map(report => report.key), [ "refused-identity:AUTHENTICATION_FAILED_INVALID_CREDENTIALS", "refused-identity:CONSOLE_OFFLINE" ]);
+});
 
 test("canTransition refuses same-phase and terminal moves while permitting every legitimate one", () => {
 

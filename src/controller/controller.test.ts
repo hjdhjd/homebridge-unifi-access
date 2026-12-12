@@ -2036,6 +2036,22 @@ test("a refused identity giving way to a refused privilege is said at error, bec
   assert.deepEqual(errors, [ retrying("Bad credentials"), retrying("Not an administrator") ]);
 });
 
+test("a sign-in refused for a new reason is said again at error, and a repeat of the same reason, bare or in a document read, is one report", async () => {
+
+  // A refusal as unifi-access raises it when the controller's answer names its reason, worded by the library's own sentence for the code.
+  const refusal = (code: string, message: string): AccessAuthError => new AccessAuthError(message, { signInReason: { code, message: "The controller's words." } });
+  const wrapped = (error: Error): AccessBootstrapError => new AccessBootstrapError("Unable to fetch the UniFi Access controller configuration.", { cause: error,
+    stage: "fetch" });
+  const credentials = refusal("AUTHENTICATION_FAILED_INVALID_CREDENTIALS", "The username or password was refused.");
+  const offline = refusal("CONSOLE_OFFLINE", "The console has no internet connection.");
+
+  // The run turns from one reason to another and back, each turn said in full, while a reason met again in a document read is the same refusal and is demoted.
+  const { errors } = await loginFailing([ credentials, wrapped(credentials), offline, credentials ], { attemptCount: 5 });
+
+  assert.deepEqual(errors, [ retrying("The username or password was refused"), retrying("The console has no internet connection"),
+    retrying("The username or password was refused") ]);
+});
+
 test("a status giving way to a realtime refusal is said again, and a run of statuses is one report", async () => {
 
   const status = (code: number): AccessRequestError => new AccessRequestError("The UniFi Access controller answered the request with HTTP status " + String(code) + ".",

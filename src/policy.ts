@@ -14,8 +14,9 @@
  * the library's own published vocabulary, which is read through rather than restated anywhere here.
  */
 import { ACCESS_AUTHENTICATION_TYPES, ACCESS_DOORBELL_REASON_CODES, ACCESS_RECOVERY_BACKOFF_MS, ACCESS_RECOVERY_REFUSAL_SCHEDULE_MS, ACCESS_RECOVERY_STEADY_INTERVAL_MS,
-  AccessApiError, AccessBootstrapError, AccessConfigurationError, AccessError, AccessProtocolError, AccessRequestError, hubDoorScopes, isControllerRefusal, isHub,
-  isPrivilegeRefusal, isReader, isSignInRefusal, normalizeActorType, normalizeMacAddress, portBindings, selectAccessPoints, terminalInput } from "unifi-access";
+  AccessApiError, AccessAuthError, AccessAuthorizationError, AccessBootstrapError, AccessConfigurationError, AccessError, AccessProtocolError, AccessRequestError,
+  hubDoorScopes, isControllerRefusal, isHub, isPrivilegeRefusal, isReader, isSignInRefusal, normalizeActorType, normalizeMacAddress, portBindings, selectAccessPoints,
+  terminalInput } from "unifi-access";
 import { ACCESS_WEBHOOK_PATH_PREFIX, ACCESS_WEBHOOK_PORT } from "./settings.ts";
 import type { AccessActorType, AccessApiCode, AccessDoorStateEntry, AccessLockRule, AccessMethod, AccessOfficialUser, AccessOfficialWebhookEndpoint,
   AccessOfficialWebhookEndpointWrite, AccessState, AccessStateDevice, AccessWebhookDelivery, AccessWebhookDoorUnlockObject, ConnectIdentity } from "unifi-access";
@@ -163,7 +164,7 @@ export function isStabilityWindowElapsed(options: { nowMs: number; stableSinceMs
 export const OFFICIAL_API_ABSENT_CODE = "CODE_OTHERS_UID_ADOPTED_NOT_SUPPORTED" satisfies AccessApiCode;
 
 /**
- * Why a retried connect attempt failed, the tag a caller's repeat-demoting log compares with the one it remembers: every kind the transport classifier names, and what
+ * Why a retried connect attempt failed, which a caller's line is worded by and its repeat-demoting log compares: every kind the transport classifier names, and what
  * a connect reads above that classifier. A host name that does not exist is told apart from a resolver that is struggling, because the two are logged at different
  * levels, and a change of level is always a change of type. A refused identity and a refused privilege are told apart because each asks a person for a different fix.
  */
@@ -174,13 +175,19 @@ export type ConnectFailureType = "no-such-host" | "rate-limit" | "refused-identi
  */
 export interface ConnectFailure {
 
+  /**
+   * The tag a caller's repeat-demoting log compares: the type, with the controller's code beside it for a refused sign-in whose answer named one, so a sign-in
+   * refused for a new reason is said in full while a repeat of the same refusal is demoted.
+   */
+  readonly key: string;
+
   /** The level a user reads it at: error when a person must act, and warning when it should fix itself. */
   readonly level: "error" | "warning";
 
   /** The reason the attempt failed, formatted as the text a user reads. */
   readonly reason: string;
 
-  /** The tag the reason falls under, which a caller's repeat-demoting log compares. */
+  /** The kind of failure the reason falls under, which a caller's line is worded by. */
   readonly type: ConnectFailureType;
 }
 
@@ -192,13 +199,30 @@ export interface ConnectFailure {
  * What the table cannot see is read above it. Every error unifi-access raises is a transport failure to the classifier, so a sign-in, a status and a response it could
  * not use all read as its codeless row. A value unifi-access did not type is an official listing that would not fold, which no bootstrap wrapper carries.
  *
+ * The repeat-demotion key is the type, except for a refused sign-in whose answer named the controller's reason, which carries that reason's code as well. The code is
+ * read from the refusal itself, the one a bootstrap document read carries as its cause included, so a refusal is keyed alike whichever read met it.
+ *
  * @param error - The failure the attempt ended in.
+ *
+ * @returns The repeat-demotion key, the level and the type of the failure.
+ */
+export function connectFailureReading(error: unknown): Pick<ConnectFailure, "key" | "level" | "type"> {
+
+  const fault = (error instanceof AccessBootstrapError) ? error.cause : error;
+  const { level, type } = connectFailureKind(error, fault);
+  const code = ((fault instanceof AccessAuthError) || (fault instanceof AccessAuthorizationError)) ? fault.signInReason?.code : undefined;
+
+  return { key: (code === undefined) ? type : (type + ":" + code), level, type };
+}
+
+/* The level and the type of a retried connect failure, which connectFailureReading documents.
+ *
+ * @param error - The failure the attempt ended in.
+ * @param fault - The failure a bootstrap error wraps, or the failure itself where nothing wraps it.
  *
  * @returns The level and the type of the failure.
  */
-export function connectFailureReading(error: unknown): Pick<ConnectFailure, "level" | "type"> {
-
-  const fault = (error instanceof AccessBootstrapError) ? error.cause : error;
+function connectFailureKind(error: unknown, fault: unknown): Pick<ConnectFailure, "level" | "type"> {
 
   if(isSignInRefusal(error)) {
 

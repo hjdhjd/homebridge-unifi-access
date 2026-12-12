@@ -4,8 +4,8 @@
  */
 import { ACCESS_WEBHOOK_EVENT_LIST, ACCESS_WEBHOOK_FRESHNESS_WINDOW_MS } from "../settings.ts";
 import type { AccessAccessory, AccessAccessoryContext } from "../types.ts";
-import type { AccessAccessoryOwnership, AccessControllerPhase, AccessLoginOutcome, ConnectFailure, ConnectFailureType, ControllerIdentity, ControllerOwnershipKeys,
-  DecoratedSerial, MembershipClaims, MembershipEntry } from "../policy.ts";
+import type { AccessAccessoryOwnership, AccessControllerPhase, AccessLoginOutcome, ConnectFailure, ControllerIdentity, ControllerOwnershipKeys, DecoratedSerial,
+  MembershipClaims, MembershipEntry } from "../policy.ts";
 import { AccessApiError, AccessClient, isAccessWebhookDelivery, isPrivilegeRefusal, maskAddressCredentials, selectAccessPoints, selectControllerUptime,
   selectDoorStates, verifyWebhookSignature } from "unifi-access";
 import type { AccessControllerConfig, AccessLogging, AccessOfficialWebhookEndpoint, AccessState, AccessStateDevice, ConnectIdentity, ConnectOptions,
@@ -401,19 +401,20 @@ export class AccessController {
    * serving it out in real seconds.
    *
    * The policy tells us why every retried attempt failed, and we say so at the level the policy read: an unbounded retry that reports nothing leaves a user with no way
-   * to tell a controller that is slow to appear from one that fails the same way on every attempt. Each report runs through one repeat-demoting log, so a type of failure
-   * is said in full the first time and again whenever the type changes, and an unchanged type goes to debug. A rate limit is said by its type alone, whichever spelling
-   * its 429 arrives in, because it is the controller asking to be asked less often and the retry already waits it out on the slower refusal schedule. The attempt wraps
-   * the report rather than the failing call, because a rejection inside an attempt releases its lines at full level and remembers nothing. A connect that succeeds ends
-   * the run and announces itself below, and an attempt torn down by our own shutdown is an orderly teardown rather than a reason to report, which is why the shutdown is
-   * read ahead of the attempt...inside it, a teardown would write a line at its level for a new type and a debug line for a repeat.
+   * to tell a controller that is slow to appear from one that fails the same way on every attempt. Each report runs through one repeat-demoting log keyed by the key the
+   * policy read, so a failure is said in full the first time and again whenever its key changes, and an unchanged key goes to debug. The key is the type of failure,
+   * and a refused sign-in's also carries the controller's code for it, so a sign-in refused for a new reason is said in full. A rate limit is said by its type alone,
+   * whichever spelling its 429 arrives in, because it is the controller asking to be asked less often and the retry already waits it out on the slower refusal
+   * schedule. The attempt wraps the report rather than the failing call, because a rejection inside an attempt releases its lines at full level and remembers nothing.
+   * A connect that succeeds ends the run and announces itself below, and an attempt torn down by our own shutdown is an orderly teardown rather than a reason to
+   * report, which is why the shutdown is read ahead of the attempt...inside it, a teardown would write a line at its level for a new key and a debug line for a repeat.
    */
   async #connect(): Promise<boolean> {
 
-    const failures = repeatDemotedLog<ConnectFailureType>(this.log);
+    const failures = repeatDemotedLog(this.log);
     const { backoff, shouldRetry } = createConnectRetryPolicy({
 
-      onFailure: ({ level, reason, type }: ConnectFailure): void => {
+      onFailure: ({ key, level, reason, type }: ConnectFailure): void => {
 
         if(this.#isShuttingDown()) {
 
@@ -437,7 +438,7 @@ export class AccessController {
             "on your console and on the Access developer API." : "";
 
           log[severity]("Unable to connect to the UniFi Access controller, and will keep trying: %s.%s", reason, remedy);
-        }, (): ConnectFailureType => type);
+        }, (): string => key);
       }
     });
 
