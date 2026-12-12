@@ -11,8 +11,8 @@ import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, Acce
 import type { CharacteristicValue, Service } from "homebridge";
 import type { DoorServiceType, HubSensorName, LogEventName } from "../policy.ts";
 import { accessMethodChoices, accessMethods, describeUnlock, deviceHasCapability, doorRole, doorbellOutcome, doorbellReaderId, doorbellRingAllowed,
-  doorbellTriggerAction, dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, logEventChoices, resolveDoorService, unlockAttribution,
-  unlockGranted } from "../policy.ts";
+  doorbellTriggerAction, dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, lockReading, logEventChoices, positionReading, resolveDoorService,
+  unlockAttribution, unlockGranted } from "../policy.ts";
 import { capabilityGate, findService, formatErrorMessage, getServiceName, guardedDispatch, presenceChanged, updateServices,
   validCharacteristic } from "homebridge-plugin-utils";
 import type { AccessAccessory } from "../types.ts";
@@ -251,7 +251,8 @@ function gateSetupLine(options: { opener: boolean; setup: AccessGateSetup | unde
  */
 export class AccessHub extends AccessDevice {
 
-  private _hkDpsState: CharacteristicValue;
+  // The door's position as Access has established it, or undefined until a reading arrives.
+  private _hkDpsState: CharacteristicValue | undefined;
   private _hkLockState: CharacteristicValue;
   private readonly doorbellGuardFilter: readonly string[];
   // The request id of the ring that is standing, or null while the doorbell is quiet; the trigger switch and the get topic mirror it, and only a cancel naming it
@@ -297,9 +298,10 @@ export class AccessHub extends AccessDevice {
 
     super(controller, projection, accessory, admission, hubProjection);
 
-    // The readings a door starts from before the door-state map is consulted, closed and secured, which configureDevice() settles from the map below.
-    this._hkDpsState = this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED;
-    this._hkLockState = this.hap.Characteristic.LockCurrentState.SECURED;
+    // The readings a door starts from before the door-state map is consulted, a position and a lock not yet known, which configureDevice() settles from the map
+    // below.
+    this._hkDpsState = undefined;
+    this._hkLockState = this.hap.Characteristic.LockCurrentState.UNKNOWN;
     this.doorbellGuardFilter = this.getFeatureValueList("Hub.Doorbell.DoorGuards");
     this.lockDelayInterval = this.getFeatureNumber("Hub.LockDelayInterval") ?? undefined;
     this.doorbellRingRequestId = null;
@@ -397,17 +399,44 @@ export class AccessHub extends AccessDevice {
     return resolveDoorService({ choice: this.getFeatureValue("Hub.Door.Service"), device: this.uda });
   }
 
-  // Convert lock string value to HomeKit LockCurrentState. The parameter is a plain string because the door state map's own vocabulary is deliberately open, and this
-  // is already total over anything it can carry: a value we don't recognize falls through to secured, which is the safe reading of an unknown lock.
-  private toLockState(lockValue: string): CharacteristicValue {
+  // Convert a door's lock member to HomeKit LockCurrentState, through the one reading of that member the status feed's lock row takes too. A member that establishes
+  // neither locked nor unlocked converts to nothing, which every caller reads as a lock Access has not reported.
+  private toLockState(lockValue: string | undefined): CharacteristicValue | undefined {
 
-    return [ "unlock", "unlocked" ].includes(lockValue) ? this.hap.Characteristic.LockCurrentState.UNSECURED : this.hap.Characteristic.LockCurrentState.SECURED;
+    switch(lockReading(lockValue)) {
+
+      case "locked":
+
+        return this.hap.Characteristic.LockCurrentState.SECURED;
+
+      case "unlocked":
+
+        return this.hap.Characteristic.LockCurrentState.UNSECURED;
+
+      default:
+
+        return undefined;
+    }
   }
 
-  // Convert DPS string value to HomeKit ContactSensorState. Total over any vocabulary for the same reason toLockState is, falling through to contact detected.
-  private toDpsState(dpsValue: string): CharacteristicValue {
+  // Convert a door's position member to HomeKit ContactSensorState, through the one reading of that member the status feed's door row takes too. A member that
+  // establishes neither open nor closed converts to nothing, which every caller reads as a position Access has not reported.
+  private toDpsState(dpsValue: string | undefined): CharacteristicValue | undefined {
 
-    return dpsValue === "open" ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED : this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED;
+    switch(positionReading(dpsValue)) {
+
+      case "open":
+
+        return this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED;
+
+      case "closed":
+
+        return this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED;
+
+      default:
+
+        return undefined;
+    }
   }
 
   // Check if a lock state represents "locked".
@@ -447,15 +476,16 @@ export class AccessHub extends AccessDevice {
   // Initialize and configure the hub or reader accessory for HomeKit.
   private configureDevice(): void {
 
-    /* Seed our door state from what the controller has established about the door we drive, before any service is configured against it. A door the controller has
-     * said nothing about, or one whose entry is silent on a member, falls back to closed and secured, the safe reading before anything has been heard. This
-     * is the one place that assumption is spelled out, for every door a hub drives, a UA Gate's included. A UA Gate's vehicle gate has no reported lock to seed
-     * from, so it starts secured, which is what it reads until an unlock opens its window.
+    /* Seed our door state from what the controller has established about the door we drive, before any service is configured against it. A door whose position
+     * or lock Access has not reported reads unknown on that reading, for every door a hub drives, a UA Gate's included, so every surface the reading drives keeps
+     * what it last showed until a reading arrives rather than showing one Access never reported. A UA Gate's vehicle gate has no reported lock to seed from, and
+     * its lock is the plugin's own unlock window, which no restart leaves open, so it starts secured, which is what it reads until an unlock opens its window.
      */
     const entry = this.#doorStateEntry;
 
-    this._hkDpsState = this.toDpsState(entry?.dps ?? "close");
-    this._hkLockState = this.toLockState(this.#reportedLock(entry) ?? "lock");
+    this._hkDpsState = this.toDpsState(entry?.dps);
+    this._hkLockState = this.toLockState(this.#reportedLock(entry)) ??
+      (isVehicleGate(this.uda) ? this.hap.Characteristic.LockCurrentState.SECURED : this.hap.Characteristic.LockCurrentState.UNKNOWN);
 
     /* Adopt whatever tamper reading our record arrived with, once, before any sensor is configured against it. Adoption is silent: a reading we are seeing for the
      * first time is not a transition anyone observed. This is deliberately the only place the record is consulted for a baseline - the configure blocks below read
@@ -1088,9 +1118,11 @@ export class AccessHub extends AccessDevice {
    * The gate's own answer is what this reads rather than a second lookup, because a lookup after the gate would find the sensor the gate just created and answer
    * it as kept, and a sensor created on a device update would go undressed.
    *
-   * @param options - The pass this settling runs as, the sensor's label, the reading it is dressed with, and the sensor and transition its gate answered.
+   * @param options - The pass this settling runs as, the sensor's label, the reading it is dressed with, where one is established, and the sensor and transition
+   *                  its gate answered.
    */
-  #settleSensor({ initialized, label, reading, service, transition }: ConfigurePass & AcquireServiceResult & { label: string; reading: CharacteristicValue }): void {
+  #settleSensor({ initialized, label, reading, service, transition }: ConfigurePass & AcquireServiceResult &
+    { label: string; reading: CharacteristicValue | undefined }): void {
 
     // A sensor this pass attached was dressed by nobody, whichever pass this is.
     const dressing = !initialized || (transition === "attached");
@@ -1141,13 +1173,20 @@ export class AccessHub extends AccessDevice {
    * by the settling helper above, where the presence reconcile left the characteristic standing. The attach rather than a write is what lets the tamper sweep reach
    * each sensor without the hub keeping a roster: validCharacteristic attaches the characteristic through getCharacteristic, and updateServices, which the sweep
    * runs, writes only where testCharacteristic finds the characteristic.
+   *
+   * A position Access has yet to report is no reading to write, so the sensor keeps what it last showed, or HAP's default where this pass created it, until the
+   * first position arrives through the delivery that writes every later one.
    */
-  #dressSensor(service: Service, reading: CharacteristicValue): void {
+  #dressSensor(service: Service, reading: CharacteristicValue | undefined): void {
 
     const contact = service.getCharacteristic(this.hap.Characteristic.ContactSensorState);
 
-    service.updateCharacteristic(this.hap.Characteristic.ContactSensorState, reading);
-    contact.onGet(this.answering(() => contact.value ?? reading));
+    if(reading !== undefined) {
+
+      service.updateCharacteristic(this.hap.Characteristic.ContactSensorState, reading);
+    }
+
+    contact.onGet(this.answering(() => contact.value ?? reading ?? null));
   }
 
   /* How a tamper verdict renders in HomeKit - the one statement of it, read by the settling helper's own write and by the projection's sweep. Nothing established
@@ -1239,14 +1278,20 @@ export class AccessHub extends AccessDevice {
       this.configureLockService(service);
     }
 
-    // Initialize the state from the reading we already hold. Putting the backing value somewhere no reading can equal is what makes the setter below run its service
-    // updates even when the state it is being given is the state we were already in.
-    const lockState = this._hkLockState;
+    // Render the reading we already hold onto the presentation this pass dressed, through the same update a change in that reading runs.
+    this.updateDoorServiceState();
 
-    this._hkLockState = -1;
-    this.hkLockState = lockState;
+    /* A lock this pass created carries HAP's default current state, which reads unlocked, so while Access has yet to report the door's lock it shows HomeKit's
+     * Unknown instead. A lock restored from the cache keeps what it last showed, and every other control this pass created keeps HAP's default until a reading
+     * arrives.
+     */
+    if((transition === "attached") && (selectedService === this.hap.Service.LockMechanism) &&
+      (this.hkLockState === this.hap.Characteristic.LockCurrentState.UNKNOWN)) {
 
-    // A vehicle gate's opener renders from the gate's position rather than from its lock, so the setter above leaves it alone, and it takes its first rendering here.
+      service.updateCharacteristic(this.hap.Characteristic.LockCurrentState, this.hap.Characteristic.LockCurrentState.UNKNOWN);
+    }
+
+    // A vehicle gate's opener renders from the gate's position rather than from its lock, so the update above leaves it alone, and it takes its first rendering here.
     if((this.doorServiceType === "GarageDoorOpener") && isVehicleGate(this.uda)) {
 
       this.#updateGarageDoorState();
@@ -1258,31 +1303,43 @@ export class AccessHub extends AccessDevice {
   // Configure a LockMechanism service.
   private configureLockService(service: Service): void {
 
-    const lockStateGetter = (): CharacteristicValue => this.hkLockState;
-    const lockCommand = async (lock: boolean): Promise<boolean> => this.hubDoorLockCommand(lock);
+    const current = service.getCharacteristic(this.hap.Characteristic.LockCurrentState);
+    const target = service.getCharacteristic(this.hap.Characteristic.LockTargetState);
 
-    service.getCharacteristic(this.hap.Characteristic.LockCurrentState).onGet(this.answering(lockStateGetter));
-    service.getCharacteristic(this.hap.Characteristic.LockTargetState).onGet(this.answering(lockStateGetter));
+    // Each state answers the lock reading, and its own value while Access has yet to report the lock, which is what the lock last showed.
+    current.onGet(this.answering(() => this.#lockRendering()?.current ?? current.value));
+    target.onGet(this.answering(() => this.#lockRendering()?.target ?? target.value));
 
-    service.getCharacteristic(this.hap.Characteristic.LockTargetState).onSet(this.answering(async (value: CharacteristicValue) => {
+    target.onSet(this.answering(async (value: CharacteristicValue) => {
 
-      const currentState = lockStateGetter();
+      // The lock reading and the target HomeKit showed, each as it stood before this write.
+      const before = this.#lockRendering();
+      const shown = target.value;
       const targetLocked = value === this.hap.Characteristic.LockTargetState.SECURED;
-      const currentlyLocked = currentState === this.hap.Characteristic.LockCurrentState.SECURED;
 
-      // A write asking for the state the door already holds has nothing to command, so it returns without dispatching.
-      if(targetLocked === currentlyLocked) {
+      /* A write asking for the state the door already holds has nothing to command, so it returns without dispatching. A door whose lock Access has yet to report
+       * holds no state to compare the write against, so every write to it is sent.
+       */
+      if(before && (targetLocked === (before.current === this.hap.Characteristic.LockCurrentState.SECURED))) {
 
         return;
       }
 
-      if(!(await lockCommand(targetLocked))) {
+      /* A refused command puts the target back on the reading it was written over. A door whose lock was not yet known when the write landed takes the reading
+       * Access has reported since, and failing that what the target showed before the write, because any other value would be a guess.
+       */
+      if(!(await this.hubDoorLockCommand(targetLocked))) {
 
-        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.LockTargetState,
-          currentlyLocked ? this.hap.Characteristic.LockTargetState.SECURED : this.hap.Characteristic.LockTargetState.UNSECURED), CHARACTERISTIC_REVERT_DELAY_MS);
+        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.LockTargetState, (before ?? this.#lockRendering())?.target ?? shown),
+          CHARACTERISTIC_REVERT_DELAY_MS);
       }
 
-      service.updateCharacteristic(this.hap.Characteristic.LockCurrentState, lockStateGetter());
+      const after = this.#lockRendering();
+
+      if(after) {
+
+        service.updateCharacteristic(this.hap.Characteristic.LockCurrentState, after.current);
+      }
     }));
   }
 
@@ -1297,9 +1354,11 @@ export class AccessHub extends AccessDevice {
 
     /* What the opener answers when HomeKit asks. A door mid-travel answers with the travel rather than with the evidence: the evidence lags the door, so answering
      * it here would put a HomeKit read straight over the transitional state the write in front of it displayed. A commanded travel answers with the travel HomeKit
-     * was shown, because the machine has not taken it yet and HomeKit is already showing it.
+     * was shown, because the machine has not taken it yet and HomeKit is already showing it. A door at rest whose evidence establishes nothing answers what the
+     * opener last showed.
      */
-    const getDoorState = (): CharacteristicValue => {
+    const current = service.getCharacteristic(this.hap.Characteristic.CurrentDoorState);
+    const getDoorState = (): CharacteristicValue | null => {
 
       const transition = this.#doorTransition;
 
@@ -1311,7 +1370,7 @@ export class AccessHub extends AccessDevice {
 
         case "idle":
 
-          return this.#doorStateFromEvidence().current;
+          return this.#doorStateFromEvidence()?.current ?? current.value;
 
         case "closing":
         case "opening":
@@ -1321,14 +1380,14 @@ export class AccessHub extends AccessDevice {
       }
     };
 
-    service.getCharacteristic(this.hap.Characteristic.CurrentDoorState).onGet(this.answering(getDoorState));
+    current.onGet(this.answering(getDoorState));
 
     /* The target HomeKit is shown is the one it last asked for or the one the evidence last confirmed, both of them written to the characteristic, so the reader
      * answers that store...and a store with nothing written to it yet answers the evidence.
      */
     const target = service.getCharacteristic(this.hap.Characteristic.TargetDoorState);
 
-    target.onGet(this.answering(() => target.value ?? this.#doorStateFromEvidence().target));
+    target.onGet(this.answering(() => target.value ?? this.#doorStateFromEvidence()?.target ?? null));
 
     target.onSet(this.answering(async (value: CharacteristicValue) => {
 
@@ -1337,12 +1396,16 @@ export class AccessHub extends AccessDevice {
       const duration = this.doorTransitionDuration;
       const running = this.#doorRunning;
 
+      // What the opener showed before this write, which a refused command puts back while the evidence establishes nothing about where the door stands.
+      const shownCurrent = current.value;
+      const shownTarget = target.value;
+
       /* A door hub's opener answers every write with the same pulse, and a single-button operator turns that pulse into whatever its next move is, so a write for
        * the position the door's sensor already reads would move the door away from it: closing a closed door opens it. A door at rest whose position is reported
        * therefore takes no command for the position it already holds. A door stopped partway reads open as well, so an open written to it is not sent either,
        * because the pulse would as likely close it. A gate is left out: its open and close are separate commands, and a gate stopped partway needs its open.
        */
-      if(!vehicleGate && this.#positionReported && (this.#doorTransition.phase === "idle") && (this.#doorStateFromEvidence().target === value)) {
+      if(!vehicleGate && this.#positionReported && (this.#doorTransition.phase === "idle") && (this.#doorStateFromEvidence()?.target === value)) {
 
         return;
       }
@@ -1413,14 +1476,30 @@ export class AccessHub extends AccessDevice {
         this.#doorCommandReturned(next, accepted);
       }
 
+      /* Revert on failure. A door whose evidence establishes where it stands takes back the state its evidence or its travel renders. Its target is the one that
+       * evidence confirms while the door stands, so no run of refused writes can leave the target beside a door it does not match, and the one opposite the write
+       * while the door travels. A door whose evidence establishes nothing takes back the target it showed before the write, because any other target would be a
+       * guess, and the state its travel renders or, while it stands, the state it showed at rest...what the opener showed before the write can be a travel an
+       * earlier write was showing while its command was out, and no machine runs that travel once the door stands, so it rests on that target's end.
+       */
       if(!accepted) {
 
-        // Revert target state on failure.
         this.timers.schedule(() => {
 
-          service.updateCharacteristic(this.hap.Characteristic.TargetDoorState,
-            shouldClose ? this.hap.Characteristic.TargetDoorState.OPEN : this.hap.Characteristic.TargetDoorState.CLOSED);
-          service.updateCharacteristic(this.hap.Characteristic.CurrentDoorState, getDoorState());
+          const evidence = this.#doorStateFromEvidence();
+          const idle = this.#doorTransition.phase === "idle";
+
+          if(evidence) {
+
+            service.updateCharacteristic(this.hap.Characteristic.TargetDoorState, idle ? evidence.target :
+              (shouldClose ? this.hap.Characteristic.TargetDoorState.OPEN : this.hap.Characteristic.TargetDoorState.CLOSED));
+            service.updateCharacteristic(this.hap.Characteristic.CurrentDoorState, getDoorState());
+
+            return;
+          }
+
+          service.updateCharacteristic(this.hap.Characteristic.TargetDoorState, shownTarget);
+          service.updateCharacteristic(this.hap.Characteristic.CurrentDoorState, idle ? this.#atRest(shownCurrent, shownTarget) : getDoorState());
         }, CHARACTERISTIC_REVERT_DELAY_MS);
       }
     }));
@@ -1550,28 +1629,40 @@ export class AccessHub extends AccessDevice {
       return;
     }
 
-    // The trigger mirrors the lock: on while anything but secured, off while secured.
-    service.getCharacteristic(this.hap.Characteristic.On).onGet(this.answering(() => this.hkLockState !== this.hap.Characteristic.LockCurrentState.SECURED));
+    const on = service.getCharacteristic(this.hap.Characteristic.On);
 
-    // The switch drives the lock through the hub lock command, and a refused command puts the switch back.
-    service.getCharacteristic(this.hap.Characteristic.On).onSet(this.answering(async (value: CharacteristicValue) => {
+    // The trigger mirrors the lock: on while unlocked, off while locked, and its own value while Access has yet to report the lock, which is what it last showed.
+    on.onGet(this.answering(() => this.#lockRendering()?.trigger ?? on.value));
+
+    /* The switch drives the lock through the hub lock command, and a refused command puts the switch back: onto the other position where the lock was known when
+     * the write landed, and otherwise onto the lock Access has reported since or, failing that, what the switch showed before the write.
+     */
+    on.onSet(this.answering(async (value: CharacteristicValue) => {
+
+      const known = this.#lockRendering() !== undefined;
+      const shown = on.value;
 
       // If we are on, we are in an unlocked state. If we are off, we are in a locked state.
       if(!(await this.hubDoorLockCommand(!value))) {
 
-        // Revert our state.
-        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, !value), CHARACTERISTIC_REVERT_DELAY_MS);
+        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, known ? !value : (this.#lockRendering()?.trigger ?? shown)),
+          CHARACTERISTIC_REVERT_DELAY_MS);
       }
     }));
 
-    // Initialize the switch.
-    service.updateCharacteristic(this.hap.Characteristic.On, false);
+    // Initialize the switch from the lock reading, which a lock Access has yet to report leaves on what the switch last showed.
+    const rendering = this.#lockRendering();
+
+    if(rendering) {
+
+      service.updateCharacteristic(this.hap.Characteristic.On, rendering.trigger);
+    }
   }
 
   /* Configure a switch that holds the door under Access's keep locked rule while it is on and returns the door to its schedule when it is turned off. It belongs to
    * a hub's door like any other and never to a UA Gate's vehicle gate, whose lock Access does not report and which locks by closing, and an entry set at global or
    * controller scope is no exception. The switch reads the rule Access reports the door held by, so it follows Access when the rule is set or ended
-   * there, and a repeat pass finds it dressed and leaves it.
+   * there, keeps what it last showed until Access reports the door's rule, and a repeat pass finds it dressed and leaves it.
    */
   private configureKeepLocked({ initialized }: ConfigurePass): void {
 
@@ -1596,21 +1687,32 @@ export class AccessHub extends AccessDevice {
       return;
     }
 
-    const holding = (): boolean => this.#keepsLocked(this.#doorStateEntry);
+    const on = service.getCharacteristic(this.hap.Characteristic.On);
+    const holding = (): boolean | undefined => this.#keepsLocked(this.#doorStateEntry);
 
-    service.getCharacteristic(this.hap.Characteristic.On).onGet(this.answering(holding));
+    // The switch answers the rule Access reports, and its own value while Access has yet to report the door's rule, which is what it last showed.
+    on.onGet(this.answering(() => holding() ?? on.value));
 
-    // The switch sets or ends the rule, and a refused command puts the switch back onto the rule Access reports.
-    service.getCharacteristic(this.hap.Characteristic.On).onSet(this.answering(async (value: CharacteristicValue) => {
+    /* The switch sets or ends the rule, and a refused command puts the switch back onto the rule Access reports, or onto what it showed before the write while
+     * Access has yet to report one.
+     */
+    on.onSet(this.answering(async (value: CharacteristicValue) => {
+
+      const shown = on.value;
 
       if(!(await this.hubDoorKeepLockedCommand(value === true))) {
 
-        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, holding()), CHARACTERISTIC_REVERT_DELAY_MS);
+        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, holding() ?? shown), CHARACTERISTIC_REVERT_DELAY_MS);
       }
     }));
 
-    // Initialize the switch from the rule Access reports the door held by.
-    service.updateCharacteristic(this.hap.Characteristic.On, holding());
+    // Initialize the switch from the rule Access reports the door held by, which a rule Access has yet to report leaves on what the switch last showed.
+    const held = holding();
+
+    if(held !== undefined) {
+
+      service.updateCharacteristic(this.hap.Characteristic.On, held);
+    }
   }
 
   /* The payload each held state topic carries, read from the state this hub holds for it. A change publishes through here, the get topics answer through here, and
@@ -1673,8 +1775,7 @@ export class AccessHub extends AccessDevice {
     }
   }
 
-  // How a lock reading is spelled on its topic: locked is true and unlocked is false, and anything else, the value a lock service is reconfigured through
-  // included, is unknown.
+  // How a lock reading is spelled on its topic: locked is true and unlocked is false, and anything else, a lock Access has yet to report included, is unknown.
   #lockPayload(state: CharacteristicValue): string {
 
     switch(state) {
@@ -1833,19 +1934,22 @@ export class AccessHub extends AccessDevice {
   /* Publish each of the named held state topics whose evidence has moved since the topic was last weighed. This is how evidence that goes, or comes back, while
    * the reading stays put reaches the topic: a terminal rewired onto the reading its sensor already holds moves no characteristic, so no change would ever tell a
    * subscriber holding unknown that the reading is known again. A rail runs it once its readings have landed, so a topic whose reading moved too was stated and
-   * weighed already.
+   * weighed already. The topics it answers are what a rail reads to follow the same move onto a control that renders from that evidence.
    *
    * @param keys - The held state topics whose evidence the calling rail can move.
+   *
+   * @returns The topics whose evidence moved.
    */
-  #publishMovedEvidence(keys: readonly AccessStateTopic[]): void {
+  #publishMovedEvidence(keys: readonly AccessStateTopic[]): AccessStateTopic[] {
 
-    for(const key of keys) {
+    const moved = keys.filter(key => this.#topicEvidence.get(key) !== this.#evidencePresent(key));
 
-      if(this.#topicEvidence.get(key) !== this.#evidencePresent(key)) {
+    for(const key of moved) {
 
-        this.#publishTopic({ key });
-      }
+      this.#publishTopic({ key });
     }
+
+    return moved;
   }
 
   /* The get and set registrations each answered topic makes, under the lifetime it is handed. Each getter answers through the payload reader, or for the doorbell
@@ -1947,7 +2051,7 @@ export class AccessHub extends AccessDevice {
     });
   }
 
-  // The client's live entry for one door, absent only where neither source had anything to say about that door.
+  // The client's live entry for one door, absent only where no source had anything to say about that door.
   #doorEntry(locationId: string): AccessDoorStateEntry | undefined {
 
     return this.controller.client.doorStates.get(locationId);
@@ -2109,13 +2213,13 @@ export class AccessHub extends AccessDevice {
     return this.dpsEvidence;
   }
 
-  /* Whether the door's position reading puts it anywhere but closed. A door whose position is not reported answers no, because the lock relay it renders from
-   * otherwise says nothing about where the door is: a relock is the relay settling, not the door coming back. This is what marks an opening, and a halt that
-   * interrupted one, as having seen the door open.
+  /* Whether the door's position reading puts it open. A door whose position is not reported answers no, because the lock relay it renders from otherwise says
+   * nothing about where the door is: a relock is the relay settling, not the door coming back. A door whose position Access has yet to report answers no as well,
+   * because nothing has seen it open. This is what marks an opening, and a halt that interrupted one, as having seen the door open.
    */
   get #positionOpen(): boolean {
 
-    return this.#positionReported && !this.isClosed(this.hkDpsState);
+    return this.#positionReported && (this.hkDpsState === this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
   }
 
   /* Project this hub's live door state into HomeKit. The controller's door-state loop calls this once from what it finds on arrival, and again on every change the
@@ -2125,12 +2229,13 @@ export class AccessHub extends AccessDevice {
    * delivery as a single-door hub's one.
    *
    * The entries we read update live from the notification stream: the wiring keys behind them are live circuit detection, and the stream reports a wiring
-   * transition as it happens. A topology refresh only ever seeds a door that has never reported, while an official read merges its facts over a held entry member
-   * by member.
+   * transition as it happens. A refresh's dashboard read restates each door it names whole, as a report does, the topology seed fills only a door no entry names,
+   * and an official read merges its facts over a held entry member by member.
    */
   public refreshDoorState(): void {
 
     const entry = this.#doorStateEntry;
+    let readingMoved = false;
 
     // Nothing established is nothing to project.
     if(entry) {
@@ -2141,17 +2246,27 @@ export class AccessHub extends AccessDevice {
       // The re-gate can move the position topic's control, and so can the evidence it read, so the topics a subscriber can ask follow it on this rail too.
       this.#reconcileTopicAnswers();
 
-      this.applyDoorState(entry);
+      readingMoved = this.applyDoorState(entry);
     }
 
     // The entry carries the door's position evidence as well as its reading, so evidence that moved while the reading stayed put is stated once the readings have
     // landed.
-    this.#publishMovedEvidence(["dps"]);
+    const evidenceMoved = this.#publishMovedEvidence(["dps"]).includes("dps");
+
+    /* One opener update per delivery, made once the readings and the position evidence have landed, because an opener whose sensor is unwired renders from its
+     * lock instead. A delivery that moved neither has nothing to tell the opener: a travel settles on a reading that moved, on the one check its accepted command
+     * makes, or on its own expiry.
+     */
+    if(readingMoved || evidenceMoved) {
+
+      this.#updateGarageDoorState();
+    }
   }
 
   /* The one voice a door's lock state is announced in: the topic a subscriber reads, and the line a user reads where they asked for it, both under the door's own
    * name. Every writer of that state speaks here once the state has moved, so whichever side observed a transition - the controller reporting it, a window of ours
    * opening or ending, or a remote unlock arriving - a user reads one vocabulary and a subscriber one topic, whose payload is read from the state just written.
+   * The one move that publishes without speaking here is a door-state delivery adopting a door's first lock reading, which nobody observed as a transition.
    *
    * @param locked - Whether the door is being announced as locked.
    */
@@ -2173,18 +2288,32 @@ export class AccessHub extends AccessDevice {
    * delivery report the same transition and have it announced once: whichever reaches here first settles the door and speaks, and the one behind it finds the
    * door settled and stays silent. A UA Gate's vehicle gate never arrives here, because Access reports no lock state for it and its window settles it instead.
    *
-   * @param lockState - The lock state the door has been reported in.
+   * A delivery that finds the door's lock unknown carries the door's first reading rather than a transition anyone observed, so the reading is adopted and its
+   * topic published without a line, as a first tamper sighting is. A remote unlock is an unlock that happened, so it is said over an unknown lock as over a known
+   * one, unless the door already reads unlocked.
+   *
+   * @param options - The lock state the door has been reported in, and whether a door-state delivery or a remote unlock reported it.
    *
    * @returns Whether the door moved.
    */
-  #applyLockState(lockState: CharacteristicValue): boolean {
+  #applyLockState({ lockState, source }: { lockState: CharacteristicValue; source: "delivery" | "remoteUnlock" }): boolean {
 
     if(lockState === this.hkLockState) {
 
       return false;
     }
 
+    const adopting = (source === "delivery") && (this.hkLockState === this.hap.Characteristic.LockCurrentState.UNKNOWN);
+
     this.hkLockState = lockState;
+
+    if(adopting) {
+
+      this.#publishTopic({ key: "lock" });
+
+      return true;
+    }
+
     this.#announceLockState(this.isLocked(lockState));
 
     return true;
@@ -2204,16 +2333,19 @@ export class AccessHub extends AccessDevice {
   }
 
   /* Whether Access reports the door held under its keep locked rule, from the rule its door-state entry names. The Keep Locked switch reads this, and so does a lock
-   * command deciding whether there is anything to send. An entry naming no rule reads as no hold, which is what a door reads after a restart until it next
-   * reports, because an entry seeded at connect carries none, and a reconnect keeps whatever the door last reported.
+   * command deciding whether there is anything to send. Any other rule the entry states reads as no hold, the empty type Access states for a door no rule governs
+   * and an unlock schedule among them. An entry carrying no rule, or a rule naming no type, has not established the door's rule at all, so it reads as unknown
+   * rather than as a hold or its absence.
    *
    * @param entry - The door's door-state entry, where it has one.
    *
-   * @returns Whether the door is held locked.
+   * @returns Whether the door is held locked, or `undefined` where its rule is not established.
    */
-  #keepsLocked(entry: { remain_unlock?: { type?: string } } | undefined): boolean {
+  #keepsLocked(entry: { remain_unlock?: { type?: string } } | undefined): boolean | undefined {
 
-    return entry?.remain_unlock?.type === KEEP_LOCKED_RULE.type;
+    const type = entry?.remain_unlock?.type;
+
+    return (type === undefined) ? undefined : (type === KEEP_LOCKED_RULE.type);
   }
 
   /* Open the vehicle gate's unlock window: the unlocked state, the announcement of it, and the relock that ends it once the gate's travel time has run.
@@ -2264,8 +2396,7 @@ export class AccessHub extends AccessDevice {
    * Whichever arrival settles the gate speaks, and every later one finds it settled and stays silent. Clearing the key first is safe from the relock's own callback,
    * because a fired one-shot has already left the registry.
    *
-   * The gate reads for UNSECURED rather than against SECURED because the lock services are reconfigured through a sentinel value that no reading equals, and a
-   * "not secured" test would announce on that sentinel. Nothing is awaited between the read and the writes, so no other arrival can settle the gate in between.
+   * Nothing is awaited between the read and the writes, so no other arrival can settle the gate in between.
    *
    * The announcement goes through the shared helper, so a window of ours speaks about the gate in the same voice every other door's reported state is spoken in.
    */
@@ -2571,9 +2702,9 @@ export class AccessHub extends AccessDevice {
     }
 
     /* A door Access holds under its keep locked rule is locked and stays so, and a lock rule sent to it would end the hold, so locking it from any surface sends
-     * nothing and answers accepted.
+     * nothing and answers accepted. A door whose rule Access has yet to report is sent the lock, so the door locks, at the cost of ending a hold that may stand.
      */
-    if(isLocking && this.#keepsLocked(this.#doorStateEntry)) {
+    if(isLocking && (this.#keepsLocked(this.#doorStateEntry) === true)) {
 
       return true;
     }
@@ -2597,25 +2728,13 @@ export class AccessHub extends AccessDevice {
     return this.#dispatchDoorCommand(target, hub => (decision.kind === "unlock") ? this.#dispatchUnlock(hub) : hub.setLockRule(decision.rule));
   }
 
-  // Return the current HomeKit DPS state that we are tracking for this hub. We read from the contact sensor service if it exists, otherwise we fall back to the
-  // backing variable. This allows GarageDoorOpener to function correctly even when the DPS contact sensor is disabled.
-  private get hkDpsState(): CharacteristicValue {
-
-    const service = this.accessory.getServiceById(this.hap.Service.ContactSensor, AccessReservedNames.CONTACT_DPS);
-
-    if(service) {
-
-      return service.getCharacteristic(this.hap.Characteristic.ContactSensorState).value ?? this._hkDpsState;
-    }
+  /* Return the door's position as Access has established it, or `undefined` while it has not. The reading is held here rather than read off the position sensor,
+   * because a sensor restored from the cache shows what it last showed rather than anything Access has reported, and because a garage door opener renders from
+   * this reading whether or not the sensor is enabled.
+   */
+  private get hkDpsState(): CharacteristicValue | undefined {
 
     return this._hkDpsState;
-  }
-
-  // Set the current HomeKit DPS state for this hub. We always update the backing variable and also update the contact sensor service if it exists.
-  private set hkDpsState(value: CharacteristicValue) {
-
-    this._hkDpsState = value;
-    this.setContactSensorState(AccessReservedNames.CONTACT_DPS, value);
   }
 
   // Return the current HomeKit lock state that we are tracking for this hub.
@@ -2633,19 +2752,32 @@ export class AccessHub extends AccessDevice {
       return;
     }
 
-    // Update the lock state.
+    // Update the lock state, and every surface it drives.
     this._hkLockState = value;
+    this.updateDoorServiceState();
+  }
 
-    // For Lock service type, update the service. For a GarageDoorOpener on any door but a vehicle gate, also update the service, since an opener with no wired
-    // position sensor derives its state from the lock relay. A vehicle gate's opener renders from the gate's position, so its position deliveries update it.
-    if((this.doorServiceType === "Lock") || !isVehicleGate(this.uda)) {
+  /* How the lock reading renders on the surfaces it drives: the lock's current and target states and the Lock Trigger, derived together so none of them can
+   * disagree with the others. A lock Access has yet to report renders as nothing at all, because a target state and a switch have no unknown of their own: every
+   * writer skips it and every getter answers its characteristic's own value, so each surface keeps what it last showed until Access reports the lock.
+   *
+   * @returns The rendering, or `undefined` while the lock is unknown.
+   */
+  #lockRendering(): { current: CharacteristicValue; target: CharacteristicValue; trigger: boolean } | undefined {
 
-      this.updateDoorServiceState();
-    } else {
+    switch(this.hkLockState) {
 
-      // A vehicle gate's opener: only update the lock trigger switch if enabled.
-      this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On,
-        value !== this.hap.Characteristic.LockCurrentState.SECURED);
+      case this.hap.Characteristic.LockCurrentState.SECURED:
+
+        return { current: this.hap.Characteristic.LockCurrentState.SECURED, target: this.hap.Characteristic.LockTargetState.SECURED, trigger: false };
+
+      case this.hap.Characteristic.LockCurrentState.UNSECURED:
+
+        return { current: this.hap.Characteristic.LockCurrentState.UNSECURED, target: this.hap.Characteristic.LockTargetState.UNSECURED, trigger: true };
+
+      default:
+
+        return undefined;
     }
   }
 
@@ -2672,13 +2804,22 @@ export class AccessHub extends AccessDevice {
    * from a single read is what keeps them from disagreeing, which two independent derivations eventually would.
    *
    * A UA Gate's vehicle gate reads its position from the location rail, which is where that hardware reports it. Every other door reads the door position sensor
-   * wherever the evidence says one is wired, and the lock relay otherwise, which is all a door with no sensor has to say about where it is.
+   * wherever the evidence says one is wired, and the lock relay otherwise, which is all a door with no sensor has to say about where it is. A door rendering from
+   * a position or a lock Access has yet to report has no evidence at all, so every writer leaves the opener as it stands, except that a travel no machine runs
+   * rests on its target's end, and every getter answers what it last showed.
    *
-   * @returns The door state to show, and the target that matches it.
+   * @returns The door state to show, and the target that matches it, or `undefined` where the evidence establishes neither.
    */
-  #doorStateFromEvidence(): { current: CharacteristicValue; target: CharacteristicValue } {
+  #doorStateFromEvidence(): { current: CharacteristicValue; target: CharacteristicValue } | undefined {
 
-    const closed = this.#positionReported ? this.isClosed(this.hkDpsState) : this.isLocked(this.hkLockState);
+    const position = this.hkDpsState;
+    const closed = this.#positionReported ? ((position === undefined) ? undefined : this.isClosed(position)) :
+      ((this.hkLockState === this.hap.Characteristic.LockCurrentState.UNKNOWN) ? undefined : this.isLocked(this.hkLockState));
+
+    if(closed === undefined) {
+
+      return undefined;
+    }
 
     return { current: closed ? this.hap.Characteristic.CurrentDoorState.CLOSED : this.hap.Characteristic.CurrentDoorState.OPEN,
       target: closed ? this.hap.Characteristic.TargetDoorState.CLOSED : this.hap.Characteristic.TargetDoorState.OPEN };
@@ -2706,6 +2847,28 @@ export class AccessHub extends AccessDevice {
 
         return this.hap.Characteristic.CurrentDoorState.STOPPED;
     }
+  }
+
+  /* Where an opener whose evidence establishes nothing stands once its machine is idle. A travel showing, whether a travel's expiry, a refused write or the
+   * accessory cache left it there, comes to rest on the end its target names: closed for a closed target, and open for any other, because no machine runs it.
+   * Every other state stands, a halt's stopped state among them, because a halt is already at rest and its target names a direction the door never reached.
+   *
+   * @param current - The current door state the opener shows.
+   * @param target - The target door state the opener shows.
+   *
+   * @returns The current door state at rest.
+   */
+  #atRest(current: CharacteristicValue | null, target: CharacteristicValue | null): CharacteristicValue {
+
+    const travels: readonly CharacteristicValue[] = [ this.hap.Characteristic.CurrentDoorState.OPENING, this.hap.Characteristic.CurrentDoorState.CLOSING ];
+
+    if((current !== null) && !travels.includes(current)) {
+
+      return current;
+    }
+
+    return (target === this.hap.Characteristic.TargetDoorState.CLOSED) ? this.hap.Characteristic.CurrentDoorState.CLOSED :
+      this.hap.Characteristic.CurrentDoorState.OPEN;
   }
 
   /* The transition the machine itself runs, beneath any travel a write has shown while its command is out. Every decision about halting, direction and settling
@@ -2854,6 +3017,11 @@ export class AccessHub extends AccessDevice {
    * closed reading once it has seen the door open, which is the door coming back. A door whose position is not reported settles no travel at all, because the
    * relay it renders from moves with the command rather than with the door. A reading that settles nothing leaves the transition and the characteristic exactly
    * as they were, and the travel's own expiry remains its way out.
+   *
+   * A door whose evidence establishes nothing keeps what the opener shows, unless the opener shows a travel no machine runs, such as one its expiry has just
+   * ended or one the accessory cache restored. That travel comes to rest on the end of the target the opener holds, which is the target HomeKit wrote for an
+   * accepted command, rather than standing on the travel until Access reports a reading. A halt's stopped state stands, because a halt is already at rest, and
+   * the target it holds names a direction the door never reached.
    */
   #updateGarageDoorState(): void {
 
@@ -2884,7 +3052,7 @@ export class AccessHub extends AccessDevice {
       // The first position reading that puts the door anywhere but closed marks an opening, and a halt that interrupted one.
       this.#markOpening(travelling);
 
-      const settles = (evidence.current === this.hap.Characteristic.CurrentDoorState.CLOSED) && (!("seenOpen" in travelling) || travelling.seenOpen);
+      const settles = (evidence?.current === this.hap.Characteristic.CurrentDoorState.CLOSED) && (!("seenOpen" in travelling) || travelling.seenOpen);
 
       if(!settles) {
 
@@ -2894,36 +3062,55 @@ export class AccessHub extends AccessDevice {
       this.#enterDoorTransition({ phase: "idle" });
     }
 
+    // A travel settles on nothing while the evidence establishes nothing, so the machine is at rest here.
+    if(!evidence) {
+
+      const shown = service.getCharacteristic(this.hap.Characteristic.CurrentDoorState).value;
+      const rest = this.#atRest(shown, service.getCharacteristic(this.hap.Characteristic.TargetDoorState).value);
+
+      if(rest !== shown) {
+
+        service.updateCharacteristic(this.hap.Characteristic.CurrentDoorState, rest);
+      }
+
+      return;
+    }
+
     service.updateCharacteristic(this.hap.Characteristic.TargetDoorState, evidence.target);
     service.updateCharacteristic(this.hap.Characteristic.CurrentDoorState, evidence.current);
   }
 
-  // Update door service state based on configured service type.
+  /* Render the lock reading on every surface it drives: the door's lock, or a garage door opener on any door but a vehicle gate, which derives its state from the
+   * lock relay where no position sensor is wired, and the Lock Trigger. A vehicle gate's opener renders from the gate's position, so its position deliveries update
+   * it. A lock Access has yet to report renders nothing on the lock or the trigger, so each keeps what it last showed.
+   */
   private updateDoorServiceState(): void {
 
-    const lockState = this.hkLockState;
+    const rendering = this.#lockRendering();
 
     if(this.doorServiceType === "GarageDoorOpener") {
 
       // The opener renders from the door position sensor as well as the relay, and from the travel it may be running, so it has an update of its own rather than
       // one this reading composes.
-      this.#updateGarageDoorState();
-    } else {
+      if(!isVehicleGate(this.uda)) {
+
+        this.#updateGarageDoorState();
+      }
+    } else if(rendering) {
 
       // The door's lock carries no subtype.
       const service = findService({ accessory: this.accessory, serviceType: this.hap.Service.LockMechanism });
 
-      if(service) {
-
-        service.updateCharacteristic(this.hap.Characteristic.LockTargetState, lockState === this.hap.Characteristic.LockCurrentState.UNSECURED ?
-          this.hap.Characteristic.LockTargetState.UNSECURED : this.hap.Characteristic.LockTargetState.SECURED);
-        service.updateCharacteristic(this.hap.Characteristic.LockCurrentState, lockState);
-      }
+      service?.updateCharacteristic(this.hap.Characteristic.LockTargetState, rendering.target);
+      service?.updateCharacteristic(this.hap.Characteristic.LockCurrentState, rendering.current);
     }
 
     // Update the lock trigger switch if enabled.
-    this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On,
-      lockState !== this.hap.Characteristic.LockCurrentState.SECURED);
+    if(rendering) {
+
+      this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On,
+        rendering.trigger);
+    }
   }
 
   /* What a terminal input reads: closed unless the terminal is in service and its reading says open. A terminal the hardware reports nothing about and one whose
@@ -2959,23 +3146,33 @@ export class AccessHub extends AccessDevice {
     return deviceHasCapability(this.uda, capability);
   }
 
-  /* Apply a door's reported state to HomeKit: the one place a door's position and lock reach their services, their MQTT tails, and their log lines.
+  /* Apply a door's reported state to HomeKit: the one place a door's position and lock reach their services, their MQTT tails, and their log lines. The opener
+   * renders from the position evidence as well as these readings, so its update is the caller's to make once that evidence has landed too.
    *
    * Both members are optional because the door-state entry carries only what the client's model has established about the door. An ABSENT member updates nothing
    * at all - not established is not a state, and writing a default for it would manufacture a reading the controller never made.
+   *
+   * @param doorState - The door's reported state.
+   *
+   * @returns Whether the delivery moved the door's lock or position reading.
    */
-  private applyDoorState(doorState: Pick<AccessDoorStateEntry, "dps" | "lock" | "remain_unlock">): void {
+  private applyDoorState(doorState: Pick<AccessDoorStateEntry, "dps" | "lock" | "remain_unlock">): boolean {
 
-    // Whether this delivery moved anything at all, which is what the opener's own update below reads.
+    // Whether this delivery moved a reading, which is what the caller's opener update reads.
     let changed = false;
 
-    // The Keep Locked switch follows the rule this delivery reports the door held by, so a rule set or ended in Access reaches it, and HAP writes nothing for a
-    // reading the switch already shows.
-    this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_KEEP_LOCKED)?.updateCharacteristic(this.hap.Characteristic.On,
-      this.#keepsLocked(doorState));
+    /* The Keep Locked switch follows the rule this delivery reports the door held by, so a rule set or ended in Access reaches it, and HAP writes nothing for a
+     * reading the switch already shows. A delivery that establishes no rule leaves the switch on what it last showed.
+     */
+    const held = this.#keepsLocked(doorState);
 
-    // Update lock state, from the reading Access reports for this door.
-    const lock = this.#reportedLock(doorState);
+    if(held !== undefined) {
+
+      this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_KEEP_LOCKED)?.updateCharacteristic(this.hap.Characteristic.On, held);
+    }
+
+    // Update lock state, from the reading Access reports for this door. A member that establishes no reading is absent for the same reason a missing one is.
+    const lock = this.toLockState(this.#reportedLock(doorState));
 
     if(lock !== undefined) {
 
@@ -2986,39 +3183,37 @@ export class AccessHub extends AccessDevice {
 
       try {
 
-        changed = this.#applyLockState(this.toLockState(lock)) || changed;
+        changed = this.#applyLockState({ lockState: lock, source: "delivery" }) || changed;
       } finally {
 
         this.#doorStateApplying = false;
       }
     }
 
-    // Update DPS state.
-    if(doorState.dps !== undefined) {
+    /* Update DPS state, from the position Access reports for this door. A member that establishes no position is absent for the same reason a missing one is. A
+     * first position after none is the door's first reading rather than a transition anyone observed, so it is adopted and its topic published without a line, as
+     * a first lock reading is.
+     */
+    const newDpsState = this.toDpsState(doorState.dps);
 
-      const newDpsState = this.toDpsState(doorState.dps);
+    if((newDpsState !== undefined) && (newDpsState !== this.hkDpsState)) {
 
-      if(newDpsState !== this.hkDpsState) {
+      const adopting = this.hkDpsState === undefined;
 
-        changed = true;
+      changed = true;
 
-        this.hkDpsState = newDpsState;
-        this.#publishTopic({ key: "dps" });
+      // The reading is held whether or not the position sensor stands, and the sensor shows it where it does.
+      this._hkDpsState = newDpsState;
+      this.setContactSensorState(AccessReservedNames.CONTACT_DPS, newDpsState);
+      this.#publishTopic({ key: "dps" });
 
-        if((this.doorServiceType === "GarageDoorOpener") || this.hints.logEvents.has("DPS")) {
+      if(!adopting && ((this.doorServiceType === "GarageDoorOpener") || this.hints.logEvents.has("DPS"))) {
 
-          this.log.info("%s is %s.", sentenceCase(DPS_LABEL), this.isClosed(newDpsState) ? "closed" : "open");
-        }
+        this.log.info("%s is %s.", sentenceCase(DPS_LABEL), this.isClosed(newDpsState) ? "closed" : "open");
       }
     }
 
-    /* One opener update per delivery, made now that both readings have landed. A delivery that told us nothing new has nothing to tell the opener either: a travel
-     * settles on a reading that moved, on the one check its accepted command makes, or on its own expiry.
-     */
-    if(changed) {
-
-      this.#updateGarageDoorState();
-    }
+    return changed;
   }
 
   // A remote unlock the controller reported, applied to the door the packet names.
@@ -3041,7 +3236,7 @@ export class AccessHub extends AccessDevice {
      * door-state rail. So the unlock is applied here as one more reported reading, and an unlock the door-state rail has already delivered finds the door settled
      * and stays silent rather than announcing the same unlock a second time.
      */
-    this.#applyLockState(this.hap.Characteristic.LockCurrentState.UNSECURED);
+    this.#applyLockState({ lockState: this.hap.Characteristic.LockCurrentState.UNSECURED, source: "remoteUnlock" });
   }
 
   /* Handle a device update, delivered once our own record has folded.
@@ -3094,9 +3289,15 @@ export class AccessHub extends AccessDevice {
       }
     }
 
-    // The record carries the wiring every terminal input reads, and part of the door's position evidence, so any of them that moved while its reading stayed put is
-    // stated here, ahead of the re-gate as the readings are.
-    this.#publishMovedEvidence(HELD_STATE_TOPICS);
+    /* The record carries the wiring every terminal input reads, and part of the door's position evidence, so any of them that moved while its reading stayed put is
+     * stated here, ahead of the re-gate as the readings are. That part is a position input whose duty the record states and which can move between the door's
+     * position and another role (`dpsSensorEligible`), so an opener whose position evidence moved here redraws from what that evidence names: the position where
+     * the input reads it, and the lock where it does not.
+     */
+    if(this.#publishMovedEvidence(HELD_STATE_TOPICS).includes("dps")) {
+
+      this.#updateGarageDoorState();
+    }
 
     // Project tampering ahead of the re-gate, so a sensor the re-gate creates on this delivery is dressed once, from the verdict this delivery established.
     const tamperMoved = this.projectTamperState();

@@ -279,8 +279,12 @@ function makeHub(options: HubOptions = {}): HubHarness {
 
   /* The client's door state map, which is where a hub reads every door it drives. An arm that named one door's entry has it keyed here under that entry's own
    * identity, so the single-door spelling and the whole-map spelling reach the hub through the one map the plugin actually reads.
+   *
+   * An arm naming no map finds the record's door reported locked and held by no rule, which is what a door Access has reported reads, so only an arm about a door
+   * Access has yet to report starts from an unknown lock or rule. An entry the arm names for that door replaces this one whole.
    */
-  const doorStates = options.doorStates ?? new Map<string, AccessDoorStateEntry>();
+  const doorStates = options.doorStates ?? new Map<string, AccessDoorStateEntry>([[ record.location_id,
+    { location_id: record.location_id, lock: "locked", remain_unlock: { type: "" } } ]]);
 
   if(options.doorState) {
 
@@ -695,6 +699,23 @@ function openerService(harness: HubHarness): Service {
   assert.ok(service, "the hub should have configured a garage door opener");
 
   return service;
+}
+
+/* A garage door opener as the accessory cache hands one back, carrying the states it last showed and none of its handlers.
+ *
+ * @param current - The current door state it last showed.
+ * @param target  - The target door state it last showed.
+ *
+ * @returns The restored opener.
+ */
+function restoredOpener(current: number, target: number): Service {
+
+  const opener = new Service.GarageDoorOpener("Test Hub");
+
+  opener.updateCharacteristic(Characteristic.CurrentDoorState, current);
+  opener.updateCharacteristic(Characteristic.TargetDoorState, target);
+
+  return opener;
 }
 
 // The lock a hub configured for its own door.
@@ -1188,17 +1209,18 @@ function securedGate(options: HubOptions = {}): HubHarness {
     device_type: "UGT", extensions: [mainPort(MAIN_DOOR)] }) });
 }
 
-test("a UA Gate door with no door state entry starts locked, and one whose entry names no lock reading starts locked too", () => {
+test("a UA Gate's vehicle gate with no door state entry starts locked, and a pedestrian door whose entry names no lock reading shows HomeKit's Unknown", () => {
 
   // The relay row reads unlocked, so a seed reading the relay rather than the door's own entry is a red test rather than an invisible pass.
-  const unseeded = makeGate({ options: ["Enable.Hub.Door.Service=Lock"], record: testHub({ configs: configRows({ deviceId: HUB_ID,
+  const unseeded = makeGate({ doorStates: new Map(), options: ["Enable.Hub.Door.Service=Lock"], record: testHub({ configs: configRows({ deviceId: HUB_ID,
     entries: { [GATE_OPERATOR_RELAY]: "on" }, tag: "hub_action" }), device_type: "UGT", extensions: [mainPort(MAIN_DOOR)] }) });
 
   assert.equal(lockService(unseeded).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
 
+  // The pedestrian door's lock is one Access has yet to report, so its lock, created at adoption, shows HomeKit's Unknown rather than HAP's unlocked default.
   const unread = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR } ]]) });
 
-  assert.equal(lockService(unread).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+  assert.equal(lockService(unread).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNKNOWN);
 });
 
 test("a UA Gate's vehicle gate starts locked whatever its door state map says, and its pedestrian door adopts its lock from the map", () => {
@@ -1239,14 +1261,318 @@ test("a UA Gate whose door state map agrees with its record adopts silently and 
 
 test("a door hub adopts its own door's reading from the door state map at construction, and says nothing about it", () => {
 
-  // A door hub's record carries no lock reading of its own, so the default reads secured, while the controller's map says the door is standing unlocked, so a seed
-  // that ignored the map renders the wrong lock.
+  // A door hub's record carries no lock reading of its own, so a seed that ignored the map would read unknown, while the controller's map says the door is standing
+  // unlocked, so that seed renders the wrong lock.
   const hub = makeHub({ doorState: { dps: "close", location_id: MAIN_DOOR, lock: "unlock" }, options: ["Enable.Hub.Door.Service=Lock"] });
 
   assert.equal(lockService(hub).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
 
   // Adoption is not a transition anyone observed, so it reaches the characteristics and publishes nothing but the device's availability.
   assert.deepEqual(hub.publishes, [adoptionStatement(hub)]);
+});
+
+test("a lock restored from the cache keeps what it showed while Access has yet to report the door's lock, and its topic says unknown", async () => {
+
+  // The cache hands the lock back unlocked, which is the value a seed guessing secured for an unreported door would write over.
+  const restored = new Service.LockMechanism("Test Hub");
+
+  restored.updateCharacteristic(Characteristic.LockCurrentState, Characteristic.LockCurrentState.UNSECURED);
+  restored.updateCharacteristic(Characteristic.LockTargetState, Characteristic.LockTargetState.UNSECURED);
+
+  const hub = makeHub({ doorStates: new Map(), existing: [restored] });
+  const lock = lockService(hub);
+
+  assert.equal(lock, restored, "the hub dresses the lock the cache carried rather than creating another");
+  assert.equal(lock.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
+  assert.equal(lock.getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.UNSECURED);
+  assert.equal(await triggerGet(lock.getCharacteristic(Characteristic.LockCurrentState)), Characteristic.LockCurrentState.UNSECURED);
+  assert.equal(await triggerGet(lock.getCharacteristic(Characteristic.LockTargetState)), Characteristic.LockTargetState.UNSECURED);
+
+  assert.deepEqual(hub.publishes, [adoptionStatement(hub)], "adoption publishes nothing but the device's availability");
+
+  // The topic states what the hub holds, which is no reading at all, whether a subscriber asks or a broker session restates it.
+  assert.equal(await hub.mqttGet("lock"), "unknown");
+  assert.deepEqual(restatedIn(restoreSession(hub.mqtt)), [[ "lock", "unknown", false ]]);
+});
+
+test("a lock created for a door Access has yet to report shows HomeKit's Unknown, its target keeping HAP's default until a reading arrives", async () => {
+
+  const hub = makeHub({ doorStates: new Map() });
+  const lock = lockService(hub);
+
+  assert.equal(lock.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNKNOWN);
+  assert.equal(await triggerGet(lock.getCharacteristic(Characteristic.LockCurrentState)), Characteristic.LockCurrentState.UNKNOWN);
+  assert.equal(lock.getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.UNSECURED);
+  assert.deepEqual(hub.lines, []);
+});
+
+test("a door's first lock reading is adopted in silence while its topic publishes it, and a remote unlock from an unknown lock is said", () => {
+
+  const hub = makeHub({ doorStates: new Map(), options: ["Enable.Hub.Lock.Trigger"] });
+  const lock = lockService(hub);
+
+  deliverDoorState(hub, { location_id: MAIN_DOOR, lock: "unlocked" });
+
+  // The reading reaches every surface the lock drives and the topic, and no line, because nobody observed a transition.
+  assert.equal(lock.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
+  assert.equal(lock.getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.UNSECURED);
+  assert.equal(switchService(hub, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On).value, true);
+  assert.deepEqual(lockPayloads(hub), ["false"]);
+  assert.deepEqual(hub.lines, []);
+
+  // Every reading after the first is a transition, said as ever.
+  deliverDoorState(hub, { location_id: MAIN_DOOR, lock: "locked" });
+
+  assert.deepEqual(lockPayloads(hub), [ "false", "true" ]);
+  assert.deepEqual(hub.lines, [LOG_PREFIX + "Door locked."]);
+
+  // A remote unlock is an unlock that happened, so it is said even over a lock Access has yet to report.
+  const remote = makeHub({ doorStates: new Map() });
+
+  remote.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: HUB_ID });
+
+  assert.equal(lockService(remote).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
+  assert.deepEqual(lockPayloads(remote), ["false"]);
+  assert.deepEqual(remote.lines, [LOG_PREFIX + "Door unlocked."]);
+});
+
+test("a lock Access has yet to report sends every write, and a refused one puts the target back on what it showed before the write", async () => {
+
+  // The cache hands the lock back locked, so an unlock written over it is refused and the target goes back to locked rather than to a guess.
+  const restored = new Service.LockMechanism("Test Hub");
+
+  restored.updateCharacteristic(Characteristic.LockCurrentState, Characteristic.LockCurrentState.SECURED);
+  restored.updateCharacteristic(Characteristic.LockTargetState, Characteristic.LockTargetState.SECURED);
+
+  const refused = makeHub({ doorStates: new Map(), existing: [restored], reject: ["unlock"] });
+
+  await writeLock(restored, Characteristic.LockTargetState.UNSECURED);
+  refused.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(refused.commands, [{ options: { actor: UNLOCK_ACTOR }, verb: "unlock" }], "the unlock is sent although the lock reads nothing to compare it with");
+  assert.equal(restored.getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.SECURED);
+  assert.equal(restored.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED, "and the current state stays as it was");
+
+  // A lock written over a created lock is sent too, where a door reading secured would send nothing, and the current state waits on Access to report it.
+  const created = makeHub({ doorStates: new Map() });
+
+  await writeLock(lockService(created), Characteristic.LockTargetState.SECURED);
+  created.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(created.commands, [{ options: undefined, rule: { type: "lock_now" }, verb: "setLockRule" }]);
+  assert.equal(lockService(created).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNKNOWN);
+});
+
+test("the lock trigger starts on for a door Access reports unlocked, and keeps what it showed while Access has yet to report the door's lock", async () => {
+
+  const unlocked = makeHub({ doorState: { location_id: MAIN_DOOR, lock: "unlocked" }, options: ["Enable.Hub.Lock.Trigger"] });
+  const trigger = switchService(unlocked, AccessReservedNames.SWITCH_LOCK_TRIGGER);
+
+  assert.equal(trigger.getCharacteristic(Characteristic.On).value, true);
+  assert.equal(await triggerGet(trigger.getCharacteristic(Characteristic.On)), true);
+
+  // A trigger the cache hands back on, over a lock nothing has reported, stays on and answers on.
+  const restored = carried(Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER);
+
+  restored.updateCharacteristic(Characteristic.On, true);
+
+  const unread = makeHub({ doorStates: new Map(), existing: [restored], options: ["Enable.Hub.Lock.Trigger"], reject: ["setLockRule"] });
+
+  assert.equal(switchService(unread, AccessReservedNames.SWITCH_LOCK_TRIGGER), restored);
+  assert.equal(restored.getCharacteristic(Characteristic.On).value, true);
+  assert.equal(await triggerGet(restored.getCharacteristic(Characteristic.On)), true);
+
+  // A lock written through it is sent, and its refusal puts the switch back on what it showed rather than onto a position nothing reported.
+  await triggerSet(restored.getCharacteristic(Characteristic.On), false);
+  unread.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(unread.commands, [{ options: undefined, rule: { type: "lock_now" }, verb: "setLockRule" }]);
+  assert.equal(restored.getCharacteristic(Characteristic.On).value, true);
+});
+
+test("an opener rendering from a lock Access has yet to report keeps what it showed, a refused travel goes back to it, and an expired one rests on its " +
+  "commanded end", async () => {
+
+  // An opener the cache hands back closed, over a door with no position sensor, which renders from its lock.
+  const closedOpener = (): Service => restoredOpener(Characteristic.CurrentDoorState.CLOSED, Characteristic.TargetDoorState.CLOSED);
+
+  const kept = makeTravellingOpener({ doorStates: new Map(), existing: [closedOpener()] });
+
+  assert.equal(openerService(kept).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(openerService(kept).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+  assert.equal(await triggerGet(openerService(kept).getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.CLOSED);
+
+  // A refused travel puts the opener back on what it showed before the write, rather than leaving it on the travel the write displayed.
+  const refused = makeTravellingOpener({ doorStates: new Map(), existing: [closedOpener()], reject: ["unlock"] });
+
+  await writeTarget(refused, Characteristic.TargetDoorState.OPEN);
+  refused.clock.advance(REVERT_DELAY_MS);
+
+  assert.equal(openerService(refused).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(openerService(refused).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+
+  // An accepted travel nothing reports on ends on its expiry at the end its command set, rather than standing on the travel.
+  const expiring = makeTravellingOpener({ doorStates: new Map(), existing: [closedOpener()] });
+
+  await writeTarget(expiring, Characteristic.TargetDoorState.OPEN);
+  expiring.clock.advance(TRAVEL_MS - 1);
+
+  assert.equal(openerService(expiring).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPENING);
+
+  expiring.clock.advance(1);
+
+  assert.equal(openerService(expiring).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
+  assert.equal(openerService(expiring).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.OPEN);
+});
+
+test("overlapping writes the controller refuses leave an opener at rest on a target that matches it, whether or not Access has reported the lock it renders " +
+  "from", async () => {
+
+  /* Each pulse is held out and then refused, so the close lands while the open is still showing its travel, and that travel is what the close found on the
+   * opener before it was written.
+   */
+  const refuseBoth = async (opener: HubHarness): Promise<void> => {
+
+    const opening = writeTarget(opener, Characteristic.TargetDoorState.OPEN);
+
+    await settle();
+
+    const closing = writeTarget(opener, Characteristic.TargetDoorState.CLOSED);
+
+    await settle();
+    opener.release();
+    await Promise.all([ opening, closing ]);
+    opener.clock.advance(REVERT_DELAY_MS);
+  };
+
+  // Over a lock Access has yet to report, the opener rests on the target it showed before the writes rather than on the travel the first one displayed.
+  const unread = makeTravellingOpener({ defer: "unlock", doorStates: new Map(), existing: [restoredOpener(Characteristic.CurrentDoorState.CLOSED,
+    Characteristic.TargetDoorState.CLOSED)], reject: ["unlock"] });
+
+  await refuseBoth(unread);
+
+  assert.deepEqual(unread.commands.map(command => command.verb), [ "unlock", "unlock" ]);
+  assert.equal(openerService(unread).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(openerService(unread).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+  assert.equal(await triggerGet(openerService(unread).getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.CLOSED);
+
+  // Over a door reported locked, the opener renders the lock, and its target is the one that lock confirms rather than the one opposite the last write.
+  const locked = makeTravellingOpener({ defer: "unlock", reject: ["unlock"] });
+
+  await refuseBoth(locked);
+
+  assert.equal(openerService(locked).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(openerService(locked).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+});
+
+test("a refused write leaves a later write's travel standing over a position Access has yet to report, until that travel's expiry rests it", async () => {
+
+  // The open's command is held out and then refused, and the close written behind it is accepted at once, so the gate runs the close's travel.
+  const gate = makeGate({ defer: "unlock", doorStates: new Map(), existing: [restoredOpener(Characteristic.CurrentDoorState.CLOSED,
+    Characteristic.TargetDoorState.CLOSED)], reject: ["unlock"] });
+  const current = openerService(gate).getCharacteristic(Characteristic.CurrentDoorState);
+  const opening = writeTarget(gate, Characteristic.TargetDoorState.OPEN);
+
+  await settle();
+  await writeTarget(gate, Characteristic.TargetDoorState.CLOSED);
+
+  assert.equal(current.value, Characteristic.CurrentDoorState.CLOSING);
+
+  gate.release();
+  await opening;
+  gate.clock.advance(REVERT_DELAY_MS);
+
+  assert.equal(current.value, Characteristic.CurrentDoorState.CLOSING, "the refused open's revert leaves the accepted close's travel on the opener");
+
+  gate.clock.advance(GATE_TRAVEL_MS - REVERT_DELAY_MS - 1);
+
+  assert.equal(current.value, Characteristic.CurrentDoorState.CLOSING);
+
+  gate.clock.advance(1);
+
+  assert.equal(current.value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(openerService(gate).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+});
+
+test("an opener the cache hands back mid-travel over evidence Access has yet to report rests on its target at adoption", async () => {
+
+  // A vehicle gate's opener renders from the gate's position, and its adoption renders it on a pass of its own.
+  const gate = makeGate({ doorStates: new Map(), existing: [restoredOpener(Characteristic.CurrentDoorState.OPENING, Characteristic.TargetDoorState.OPEN)] });
+
+  assert.equal(openerService(gate).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
+  assert.equal(openerService(gate).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.OPEN);
+  assert.equal(await triggerGet(openerService(gate).getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.OPEN);
+
+  // A door hub's opener with no position sensor renders from its lock, through the update the lock reading drives.
+  const opener = makeOpener({ doorStates: new Map(), existing: [restoredOpener(Characteristic.CurrentDoorState.CLOSING, Characteristic.TargetDoorState.CLOSED)] });
+
+  assert.equal(openerService(opener).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(openerService(opener).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+  assert.equal(await triggerGet(openerService(opener).getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.CLOSED);
+});
+
+test("an opener over a lock Access has yet to report keeps a halt's stopped state once the halt's expiry passes", async () => {
+
+  const opener = makeTravellingOpener({ doorStates: new Map(), existing: [restoredOpener(Characteristic.CurrentDoorState.CLOSED,
+    Characteristic.TargetDoorState.CLOSED)] });
+  const current = openerService(opener).getCharacteristic(Characteristic.CurrentDoorState);
+
+  // An open, and a close written while it travels, which halts it partway.
+  await writeTarget(opener, Characteristic.TargetDoorState.OPEN);
+  opener.clock.advance(REVERT_DELAY_MS);
+  await writeTarget(opener, Characteristic.TargetDoorState.CLOSED);
+  opener.clock.advance(REVERT_DELAY_MS);
+
+  assert.equal(current.value, Characteristic.CurrentDoorState.STOPPED);
+
+  // The halt's target names a close the door never made, so the expiry leaves the halt standing rather than resting it there.
+  opener.clock.advance(TRAVEL_MS);
+
+  assert.equal(current.value, Characteristic.CurrentDoorState.STOPPED);
+  assert.equal(await triggerGet(current), Characteristic.CurrentDoorState.STOPPED);
+});
+
+test("a refused write to an opener over a lock Access has yet to report leaves a halt's stopped state standing", async () => {
+
+  const opener = makeOpener({ doorStates: new Map(), existing: [restoredOpener(Characteristic.CurrentDoorState.STOPPED, Characteristic.TargetDoorState.CLOSED)],
+    reject: ["unlock"] });
+  const service = openerService(opener);
+
+  // A halt is already at rest, so adoption leaves it as the cache handed it back.
+  assert.equal(service.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.STOPPED);
+
+  await writeTarget(opener, Characteristic.TargetDoorState.OPEN);
+  opener.clock.advance(REVERT_DELAY_MS);
+
+  // The refusal puts back what the opener showed rather than resting the halt on a close the door never made.
+  assert.deepEqual(opener.commands, [{ options: { actor: UNLOCK_ACTOR }, verb: "unlock" }]);
+  assert.equal(service.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.STOPPED);
+  assert.equal(service.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+});
+
+test("a lock reading in any spelling Access uses is read, and a value outside that vocabulary moves nothing", () => {
+
+  for(const [ spelling, reading ] of [ [ "lock", Characteristic.LockCurrentState.SECURED ], [ "locked", Characteristic.LockCurrentState.SECURED ],
+    [ "unlock", Characteristic.LockCurrentState.UNSECURED ], [ "unlocked", Characteristic.LockCurrentState.UNSECURED ] ] as const) {
+
+    const hub = makeHub({ doorState: { location_id: MAIN_DOOR, lock: spelling } });
+
+    assert.equal(lockService(hub).getCharacteristic(Characteristic.LockCurrentState).value, reading, spelling);
+  }
+
+  // A door whose only lock value is one nothing recognizes reads as a door Access has yet to report.
+  const unread = makeHub({ doorState: { location_id: MAIN_DOOR, lock: "jammed" } });
+
+  assert.equal(lockService(unread).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNKNOWN);
+
+  // And a door already reading moves nowhere on one: no characteristic, no topic and no line.
+  const known = makeHub();
+
+  deliverDoorState(known, { location_id: MAIN_DOOR, lock: "jammed" });
+
+  assert.equal(lockService(known).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+  assert.deepEqual(lockPayloads(known), []);
+  assert.deepEqual(known.lines, []);
 });
 
 test("a doorbell call that ended on this hub's reader is logged, and one on another hub's is not", () => {
@@ -1935,14 +2261,15 @@ test("a hub with no door control surface refuses every door command with the one
 
   const hub = makeHub({ hubless: true });
 
+  // A hub with no door control surface names no door, so its lock is one Access has yet to report and shows HomeKit's Unknown.
+  assert.equal(lockService(hub).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNKNOWN);
+
   await writeLock(lockService(hub), Characteristic.LockTargetState.UNSECURED);
 
   assert.deepEqual(hub.commands, [], "a hub with nothing to dispatch on is refused here rather than dispatched into");
   assert.deepEqual(hub.errors, [LOG_PREFIX + "Unable to unlock the door. This device does not expose door controls."]);
 
-  /* The locking direction reaches the command through MQTT rather than through the tile: the lock service's write handler suppresses a lock write on a hub whose
-   * reading is already secured, so the topic is the surface that drives that direction here.
-   */
+  // The locking direction is refused the same way, reached here through MQTT, whose set sends whatever the lock reads.
   await hub.mqttSet("lock", "true");
   await settle();
 
@@ -3102,7 +3429,8 @@ test("a garage door opener never consults the lock delay, in either direction", 
 
 test("a refused close puts a gate's opener back and leaves the lock state and the pending relock exactly as they were", async () => {
 
-  const gate = makeGate({ options: ["Enable.Hub.Lock.Trigger"], reject: ["close"] });
+  // The gate reports itself closed, so the refused close has a position to go back to.
+  const gate = makeGate({ doorState: { dps: "close", location_id: MAIN_DOOR }, options: ["Enable.Hub.Lock.Trigger"], reject: ["close"] });
   const opener = openerService(gate);
   const trigger = switchService(gate, AccessReservedNames.SWITCH_LOCK_TRIGGER);
 
@@ -3116,7 +3444,7 @@ test("a refused close puts a gate's opener back and leaves the lock state and th
   gate.clock.advance(REVERT_DELAY_MS);
 
   // Nothing settled, so the transitional state HomeKit was shown goes back to where the gate actually stands.
-  assert.equal(opener.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.OPEN);
+  assert.equal(opener.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
   assert.equal(opener.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
   assert.equal(trigger.getCharacteristic(Characteristic.On).value, true, "a close the controller refused never locks the door behind HomeKit's back");
 
@@ -3145,7 +3473,7 @@ test("a refused pulse puts a door hub's opener back", async () => {
   opener.clock.advance(REVERT_DELAY_MS);
 
   assert.deepEqual(opener.commands, [{ options: { actor: UNLOCK_ACTOR }, verb: "unlock" }]);
-  assert.equal(service.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.OPEN);
+  assert.equal(service.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
   assert.equal(service.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
 
 });
@@ -3706,7 +4034,9 @@ test("a hub inside its removal window refreshes nothing and throws nothing at th
   assert.doesNotThrow(() => departing.hub.refreshDoorState());
   assert.deepEqual(departing.publishes, [adoptionStatement(departing)]);
   assert.deepEqual(departing.lines, []);
-  assert.equal(lockService(departing).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+
+  // A hub with no door to read has no lock Access reports, so the lock it created at adoption shows HomeKit's Unknown and the delivery leaves it there.
+  assert.equal(lockService(departing).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNKNOWN);
 });
 
 test("a door hub announces what the controller reports under its own door's name, once per transition", () => {
@@ -4338,7 +4668,8 @@ test("a door with no travel time to model renders instantly, and a UA Gate's veh
 
   assert.equal(service.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
 
-  const gate = makeGate();
+  // The gate reports itself closed and nothing moves that reading, so its travel ends on the evidence it finds there.
+  const gate = makeGate({ doorState: { dps: "close", location_id: MAIN_DOOR } });
   const gateService = openerService(gate);
 
   await writeTarget(gate, Characteristic.TargetDoorState.OPEN);
@@ -4353,6 +4684,112 @@ test("a door with no travel time to model renders instantly, and a UA Gate's veh
   gate.clock.advance(1);
 
   assert.equal(gateService.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+});
+
+test("a vehicle gate whose position Access has yet to report keeps what its opener and sensor showed, says unknown on its topic, and adopts its first " +
+  "position in silence", async () => {
+
+  // The cache hands the opener and the sensor back open, which is what a seed guessing closed for an unreported position would write over.
+  const restored = (): Service[] => {
+
+    const opener = restoredOpener(Characteristic.CurrentDoorState.OPEN, Characteristic.TargetDoorState.OPEN);
+    const sensor = carried(Service.ContactSensor, AccessReservedNames.CONTACT_DPS);
+
+    sensor.updateCharacteristic(Characteristic.ContactSensorState, Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+
+    return [ opener, sensor ];
+  };
+
+  const gate = makeGate({ doorStates: new Map(), existing: restored() });
+  const opener = openerService(gate);
+  const sensor = contactSensor(gate, AccessReservedNames.CONTACT_DPS);
+
+  assert.equal(opener.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
+  assert.equal(opener.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.OPEN);
+  assert.equal(await triggerGet(opener.getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.OPEN);
+  assert.equal(sensor.getCharacteristic(Characteristic.ContactSensorState).value, Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+  assert.equal(await triggerGet(sensor.getCharacteristic(Characteristic.ContactSensorState)), Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+  assert.equal(await gate.mqttGet("dps"), "unknown");
+
+  // The first position Access reports reaches the sensor, the opener and the topic without a line, and every move after it is said as ever.
+  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR });
+
+  assert.equal(sensor.getCharacteristic(Characteristic.ContactSensorState).value, Characteristic.ContactSensorState.CONTACT_DETECTED);
+  assert.equal(opener.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+  assert.equal(opener.getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
+  assert.deepEqual(topicPayloads(gate, "dps"), ["false"]);
+  assert.deepEqual(gate.lines, []);
+
+  deliverDoorState(gate, { dps: "open", location_id: MAIN_DOOR });
+
+  assert.deepEqual(topicPayloads(gate, "dps"), [ "false", "true" ]);
+  assert.deepEqual(gate.lines, [LOG_PREFIX + "Door position sensor is open."]);
+
+  // A close is sent over the unreported position, and its refusal puts the opener back on what it showed before the write.
+  const refused = makeGate({ doorStates: new Map(), existing: restored(), reject: ["close"] });
+
+  await writeTarget(refused, Characteristic.TargetDoorState.CLOSED);
+  refused.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(refused.commands, [{ options: { doorId: MAIN_DOOR }, verb: "close" }]);
+  assert.equal(openerService(refused).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
+  assert.equal(openerService(refused).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.OPEN);
+
+  // An accepted close nothing reports on ends on its expiry at the end its command set.
+  const closing = makeGate({ doorStates: new Map(), existing: restored() });
+
+  await writeTarget(closing, Characteristic.TargetDoorState.CLOSED);
+  closing.clock.advance(GATE_TRAVEL_MS);
+
+  assert.equal(openerService(closing).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
+});
+
+test("a UA Ultra wired for its door position keeps what its sensor showed until Access reports the position, reads close and closed as closed, and moves " +
+  "nothing on none", async () => {
+
+  // The cache hands the sensor back open over an entry that carries no position.
+  const restoredOpen = (): Service => {
+
+    const sensor = carried(Service.ContactSensor, AccessReservedNames.CONTACT_DPS);
+
+    sensor.updateCharacteristic(Characteristic.ContactSensorState, Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+
+    return sensor;
+  };
+
+  const ultra = makeHub({ existing: [restoredOpen()], record: ultraRecord("dps") });
+  const sensor = contactSensor(ultra, AccessReservedNames.CONTACT_DPS);
+
+  assert.equal(sensor.getCharacteristic(Characteristic.ContactSensorState).value, Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+  assert.equal(await triggerGet(sensor.getCharacteristic(Characteristic.ContactSensorState)), Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+  assert.equal(await ultra.mqttGet("dps"), "unknown");
+
+  // A none is the controller reporting an unwired sensor rather than a position, which the Ultra's own duty overrules, so it moves nothing.
+  deliverDoorState(ultra, { dps: "none", location_id: MAIN_DOOR, lock: "locked" });
+
+  assert.equal(sensor.getCharacteristic(Characteristic.ContactSensorState).value, Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
+  assert.deepEqual(topicPayloads(ultra, "dps"), []);
+
+  // Each spelling of closed is read as closed, the first of them adopted in silence.
+  for(const spelling of [ "close", "closed" ]) {
+
+    const read = makeHub({ existing: [restoredOpen()], record: ultraRecord("dps") });
+
+    deliverDoorState(read, { dps: spelling, location_id: MAIN_DOOR, lock: "locked" });
+
+    assert.equal(contactSensor(read, AccessReservedNames.CONTACT_DPS).getCharacteristic(Characteristic.ContactSensorState).value,
+      Characteristic.ContactSensorState.CONTACT_DETECTED, spelling);
+    assert.deepEqual(topicPayloads(read, "dps"), ["false"], spelling);
+    assert.deepEqual(read.lines, [], spelling);
+  }
+
+  // An opener rendering from that unreported position sends a close written over a tile showing closed, because nothing establishes that the door is.
+  const closedOpener = restoredOpener(Characteristic.CurrentDoorState.CLOSED, Characteristic.TargetDoorState.CLOSED);
+  const opener = makeOpener({ existing: [closedOpener], record: ultraRecord("dps") });
+
+  await writeTarget(opener, Characteristic.TargetDoorState.CLOSED);
+
+  assert.deepEqual(opener.commands, [{ options: { actor: UNLOCK_ACTOR }, verb: "unlock" }]);
 });
 
 test("an opener reads the door position sensor where one is wired, and the lock relay where none is", () => {
@@ -4380,6 +4817,63 @@ test("one delivery makes one opener update, from both of its readings and in the
   assert.deepEqual(writesOn(opener.accessory, openerService(opener)), [
     { characteristic: Characteristic.TargetDoorState.UUID, value: Characteristic.TargetDoorState.OPEN },
     { characteristic: Characteristic.CurrentDoorState.UUID, value: Characteristic.CurrentDoorState.OPEN } ]);
+});
+
+test("an opener whose door position sensor is unwired redraws once from its lock, and a delivery moving nothing writes nothing to it", async () => {
+
+  // The sensor reads open over a door reported locked, so the opener shows open until the sensor goes and the lock is what it renders from.
+  const opener = makeOpener({ doorState: { dps: "open", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type: "" } } });
+  const service = openerService(opener);
+
+  assert.equal(service.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
+
+  // The none moves no position reading, only the evidence the opener renders from.
+  opener.accessory.clearObservations();
+  deliverDoorState(opener, { dps: "none", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type: "" } });
+
+  assert.deepEqual(writesOn(opener.accessory, service), [
+    { characteristic: Characteristic.TargetDoorState.UUID, value: Characteristic.TargetDoorState.CLOSED },
+    { characteristic: Characteristic.CurrentDoorState.UUID, value: Characteristic.CurrentDoorState.CLOSED } ]);
+  assert.equal(await triggerGet(service.getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.CLOSED);
+
+  // The same delivery again moves no reading and no evidence.
+  opener.accessory.clearObservations();
+  deliverDoorState(opener, { dps: "none", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type: "" } });
+
+  assert.deepEqual(writesOn(opener.accessory, service), []);
+
+  // A delivery moving the lock and the position evidence together is still one update, from the lock the opener renders from once its sensor goes.
+  const both = makeOpener({ doorState: { dps: "open", location_id: MAIN_DOOR, lock: "unlocked", remain_unlock: { type: "" } } });
+
+  both.accessory.clearObservations();
+  deliverDoorState(both, { dps: "none", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type: "" } });
+
+  assert.deepEqual(writesOn(both.accessory, openerService(both)), [
+    { characteristic: Characteristic.TargetDoorState.UUID, value: Characteristic.TargetDoorState.CLOSED },
+    { characteristic: Characteristic.CurrentDoorState.UUID, value: Characteristic.CurrentDoorState.CLOSED } ]);
+});
+
+test("a UA Ultra's opener redraws once from its lock on the device update that moves its input's duty away from the door's position", async () => {
+
+  const opener = makeOpener({ doorState: { dps: "open", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type: "" } }, record: ultraRecord("dps") });
+  const service = openerService(opener);
+
+  assert.equal(service.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
+
+  // A device update that keeps the input on the door's position moves no evidence, so the opener has nothing to redraw.
+  opener.accessory.clearObservations();
+  restateRecord(opener, { extensions: ultraRecord("dps").extensions });
+
+  assert.deepEqual(writesOn(opener.accessory, service), []);
+
+  // The record restated with the input on request-to-exit duty, which leaves the door-state entry exactly as it was.
+  opener.accessory.clearObservations();
+  restateRecord(opener, { extensions: ultraRecord("rex").extensions });
+
+  assert.deepEqual(writesOn(opener.accessory, service), [
+    { characteristic: Characteristic.TargetDoorState.UUID, value: Characteristic.TargetDoorState.CLOSED },
+    { characteristic: Characteristic.CurrentDoorState.UUID, value: Characteristic.CurrentDoorState.CLOSED } ]);
+  assert.equal(await triggerGet(service.getCharacteristic(Characteristic.CurrentDoorState)), Characteristic.CurrentDoorState.CLOSED);
 });
 
 test("a UA Gate's MQTT position topic answers the state it holds, a kept sensor with no evidence answers unknown, and a hub showing no position " +
@@ -4864,13 +5358,15 @@ test("the Keep Locked switch reads the rule Access reports, from the door's stat
 
   // A door held when the hub is built reads on, and one Access reports no rule for reads off.
   const held = makeHub({ doorState: HELD, options: [KEEP_LOCKED] });
-  const free = makeHub({ doorState: { dps: "close", location_id: MAIN_DOOR, lock: "locked" }, options: [KEEP_LOCKED] });
+  const free = makeHub({ doorState: { dps: "close", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type: "" } }, options: [KEEP_LOCKED] });
 
   assert.equal(switchService(held, AccessReservedNames.SWITCH_KEEP_LOCKED).getCharacteristic(Characteristic.On).value, true);
   assert.equal(await triggerGet(switchService(held, AccessReservedNames.SWITCH_KEEP_LOCKED).getCharacteristic(Characteristic.On)), true);
   assert.equal(switchService(free, AccessReservedNames.SWITCH_KEEP_LOCKED).getCharacteristic(Characteristic.On).value, false);
 
-  // The rule set and ended in Access, streamed onto a running door, moves the switch each way, and a delivery restating it moves nothing.
+  /* The rule set and ended in Access, streamed onto a running door, moves the switch each way, and a delivery restating it moves nothing. A delivery establishing
+   * no rule leaves the switch on what it showed, and a rule other than keep locked reads as no hold.
+   */
   const keep = switchService(free, AccessReservedNames.SWITCH_KEEP_LOCKED);
   const readings: unknown[] = [];
 
@@ -4881,8 +5377,66 @@ test("the Keep Locked switch reads the rule Access reports, from the door's stat
     readings.push(keep.getCharacteristic(Characteristic.On).value);
   }
 
-  assert.deepEqual(readings, [ true, true, false, false, true ]);
+  assert.deepEqual(readings, [ true, true, true, false, true ]);
   assert.deepEqual(free.commands, [], "following Access sends nothing back to it");
+});
+
+test("a Keep Locked switch keeps what it showed until Access reports the door's rule, and every rule but keep locked reads off", async () => {
+
+  // The cache hands the switch back on, over a door whose entry carries no rule, so a reading of the absent rule as no hold is a red test here.
+  const restored = carried(Service.Switch, AccessReservedNames.SWITCH_KEEP_LOCKED);
+
+  restored.updateCharacteristic(Characteristic.On, true);
+
+  const hub = makeHub({ doorState: { location_id: MAIN_DOOR, lock: "locked" }, existing: [restored], options: [KEEP_LOCKED] });
+
+  assert.equal(switchService(hub, AccessReservedNames.SWITCH_KEEP_LOCKED), restored);
+  assert.equal(restored.getCharacteristic(Characteristic.On).value, true, "adoption leaves the switch on what it showed");
+  assert.equal(await triggerGet(restored.getCharacteristic(Characteristic.On)), true);
+
+  deliverDoorState(hub, { location_id: MAIN_DOOR, lock: "unlocked" });
+
+  assert.equal(restored.getCharacteristic(Characteristic.On).value, true, "and so does a delivery that establishes no rule");
+
+  // Each rule Access states that is not keep locked reads off, the empty type of a door no rule governs and an unlock schedule alike, and keep locked reads on.
+  const readings: unknown[] = [];
+
+  for(const type of [ "", "keep_lock", "schedule", "keep_lock", "lock_early" ]) {
+
+    deliverDoorState(hub, { location_id: MAIN_DOOR, lock: "locked", remain_unlock: { type } });
+    readings.push(restored.getCharacteristic(Characteristic.On).value);
+  }
+
+  assert.deepEqual(readings, [ false, true, false, true, false ]);
+  assert.deepEqual(hub.commands, []);
+});
+
+test("a lock while the door's rule is unknown is sent, and a refused Keep Locked write while it is unknown puts the switch back on what it showed", async () => {
+
+  // Every lock surface sends the lock over a rule Access has yet to report, so the door locks even at the cost of a hold that may stand.
+  const unread = makeHub({ doorState: { location_id: MAIN_DOOR, lock: "unlocked" }, options: ["Enable.Hub.Lock.Trigger"] });
+
+  await writeLock(lockService(unread), Characteristic.LockTargetState.SECURED);
+  await triggerSet(switchService(unread, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On), false);
+  await unread.mqttSet("lock", "true");
+  await settle();
+
+  const lockNow = { options: undefined, rule: { type: "lock_now" }, verb: "setLockRule" };
+
+  assert.deepEqual(unread.commands, [ lockNow, lockNow, lockNow ]);
+
+  // The cache hands the switch back on, and a release refused while nothing reports the rule puts it back on rather than onto a guess.
+  const restored = carried(Service.Switch, AccessReservedNames.SWITCH_KEEP_LOCKED);
+
+  restored.updateCharacteristic(Characteristic.On, true);
+
+  const refused = makeHub({ doorState: { location_id: MAIN_DOOR, lock: "locked" }, existing: [restored], options: [KEEP_LOCKED], reject: ["setLockRule"] });
+
+  await triggerSet(restored.getCharacteristic(Characteristic.On), false);
+  refused.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(refused.commands, [{ options: undefined, rule: { type: "reset" }, verb: "setLockRule" }]);
+  assert.equal(restored.getCharacteristic(Characteristic.On).value, true);
 });
 
 test("a door held under the keep locked rule takes a lock from any surface as done and sends nothing, and still unlocks", async () => {
@@ -5497,7 +6051,8 @@ test("a hub carries a terminal input's change to the characteristic, the topic, 
 
 test("every position and terminal sensor is the subject of its own sentence, named by the one spelling its label is held under", () => {
 
-  const hub = makeHub();
+  // The door's position is already reported, so the reading below is a move its line announces rather than a first reading adopted in silence.
+  const hub = makeHub({ doorState: { dps: "close", location_id: MAIN_DOOR, lock: "lock" } });
 
   deliverDoorState(hub, { dps: "open", location_id: MAIN_DOOR, lock: "lock" });
 

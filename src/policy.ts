@@ -1147,6 +1147,65 @@ export function dpsSensorEligible(options: { device: AccessStateDevice; entry: A
 }
 
 /**
+ * What a door's lock member establishes about its lock - the one reading of that member the hub's lock and the status feed's lock row take, so HomeKit and the
+ * settings page cannot disagree about a door. `locked` and `unlocked` are the condition as the library reports it, and `lock` and `unlock` are the same condition
+ * in the official API's verbs. Any other value establishes nothing, an absent member included: a value outside this vocabulary is not a reading any surface can
+ * show as locked or unlocked, and showing it as locked would be a guess.
+ *
+ * @param lock - The door's lock member, or `undefined` where its entry carries none.
+ *
+ * @returns `"locked"` or `"unlocked"`, or `undefined` where the member establishes neither.
+ */
+export function lockReading(lock: string | undefined): "locked" | "unlocked" | undefined {
+
+  switch(lock) {
+
+    case "lock":
+    case "locked":
+
+      return "locked";
+
+    case "unlock":
+    case "unlocked":
+
+      return "unlocked";
+
+    default:
+
+      return undefined;
+  }
+}
+
+/**
+ * What a door's position member establishes about where the door stands - the one reading of that member the hub's position sensor, a garage door opener
+ * rendering from that position and the status feed's door row take, as {@link lockReading} is for the lock. `open` reads open, and `close` and `closed` read
+ * closed. Any other value establishes nothing, an absent member included: `none` is the controller reporting an unwired sensor rather than a position, and a
+ * value outside this vocabulary is not a position any surface can show as open or closed without guessing.
+ *
+ * @param dps - The door's position member, or `undefined` where its entry carries none.
+ *
+ * @returns `"open"` or `"closed"`, or `undefined` where the member establishes neither.
+ */
+export function positionReading(dps: string | undefined): "closed" | "open" | undefined {
+
+  switch(dps) {
+
+    case "open":
+
+      return "open";
+
+    case "close":
+    case "closed":
+
+      return "closed";
+
+    default:
+
+      return undefined;
+  }
+}
+
+/**
  * What a lock or unlock command should carry, given how the user configured the door's lock delay.
  *
  * The mapping is total over its whole input space, so the safety of a lock command is owned here, where it is tested, rather than resting on a guard somewhere

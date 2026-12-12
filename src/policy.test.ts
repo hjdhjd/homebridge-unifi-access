@@ -17,9 +17,9 @@ import { ROOT_ID, configRows, doorsTopology, gatePort, gatePorts, hubRecord, rea
 import { accessMethodChoices, accessMethods, accessoryOwnership, accessoryStranded, canTransition, composeConnectIdentity, computeStableSince, connectFailureReading,
   createConnectRetryPolicy, createMembershipSelector, describeUnlock, deviceDisplayName, deviceHasCapability, deviceModel, deviceName, deviceRecord, deviceSerial,
   doorGuardChoices, doorRole, doorServiceChoices, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction, dpsSensorEligible, hasDpsEvidence,
-  hubSensorChoices, hubSensorModels, isManagedRecord, isStabilityWindowElapsed, isSupportedAccessDevice, isVehicleGate, lockCommandRule, logEventChoices,
-  membershipRecords, membershipVerdict, multiDoorPort, officialDeviceModel, orphanedWebhookRegistrations, projectedRecords, reclaimFenceOpen, recordAvailable,
-  recordByIdentity, recordByMac, resolveDoorService, resolveWebhookPort, serialForm, unlockAttribution, unlockGranted,
+  hubSensorChoices, hubSensorModels, isManagedRecord, isStabilityWindowElapsed, isSupportedAccessDevice, isVehicleGate, lockCommandRule, lockReading, logEventChoices,
+  membershipRecords, membershipVerdict, multiDoorPort, officialDeviceModel, orphanedWebhookRegistrations, positionReading, projectedRecords, reclaimFenceOpen,
+  recordAvailable, recordByIdentity, recordByMac, resolveDoorService, resolveWebhookPort, serialForm, unlockAttribution, unlockGranted,
   webhookDeliveryFresh, webhookEndpointPath, webhookEndpointUrl, webhookRegistrationPlan, webhookRegistrations, webhookSignatureHeader } from "./policy.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -914,6 +914,36 @@ test("lockCommandRule maps every configured interval onto the verb that expresse
    */
   assert.deepEqual(lockCommandRule({ delayInterval: 1, isLocking: false }), { kind: "rule", rule: { interval: 1, type: "custom" } });
   assert.deepEqual(lockCommandRule({ delayInterval: 15, isLocking: false }), { kind: "rule", rule: { interval: 15, type: "custom" } });
+});
+
+test("lockReading reads a door's lock member in every spelling Access uses and establishes nothing from any other value", () => {
+
+  // The library reports the condition and the official API answers the verb, and every spelling of one condition reads the same.
+  assert.equal(lockReading("locked"), "locked");
+  assert.equal(lockReading("lock"), "locked");
+  assert.equal(lockReading("unlocked"), "unlocked");
+  assert.equal(lockReading("unlock"), "unlocked");
+
+  /* An absent member and a value outside the vocabulary establish nothing. These are the inputs that tell this reading from one falling through to locked, which
+   * would satisfy every arm above and answer locked here.
+   */
+  assert.equal(lockReading(undefined), undefined);
+  assert.equal(lockReading(""), undefined);
+  assert.equal(lockReading("jammed"), undefined);
+});
+
+test("positionReading reads a door's position member in every spelling of closed and establishes nothing from none or any other value", () => {
+
+  assert.equal(positionReading("open"), "open");
+  assert.equal(positionReading("close"), "closed");
+  assert.equal(positionReading("closed"), "closed");
+
+  /* None is the controller reporting an unwired sensor rather than a position, and a value outside the vocabulary is no position at all. These are the inputs
+   * that tell this reading from one falling through to closed, which would satisfy every arm above and answer closed here.
+   */
+  assert.equal(positionReading(undefined), undefined);
+  assert.equal(positionReading("none"), undefined);
+  assert.equal(positionReading("ajar"), undefined);
 });
 
 test("composeConnectIdentity accepts every whole identity and names every missing half", () => {

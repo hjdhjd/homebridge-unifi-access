@@ -357,12 +357,27 @@ test("the row policy degrades each absent or unwired reading to the placeholder 
   assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "close" }), kind: "device", state })),
     [ [ "lock", "" ], [ "door", "Closed" ] ]);
 
+  // A lock value outside the vocabulary establishes nothing, so it degrades the row exactly as an absent member does rather than reading as locked, and the
+  // official API's verbs read as the conditions they name.
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "close", lock: "jammed" }), kind: "device", state })),
+    [ [ "lock", "" ], [ "door", "Closed" ] ]);
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "close", lock: "lock" }), kind: "device", state })),
+    [ [ "lock", "Locked" ], [ "door", "Closed" ] ]);
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "close", lock: "unlock" }), kind: "device", state })),
+    [ [ "lock", "Unlocked" ], [ "door", "Closed" ] ]);
+
   // A dps of "none" - the controller positively reporting an unwired sensor - answers the door row exactly as an absent dps does: the two independent no-evidence
   // readings degrade identically.
   assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "none", lock: "locked" }), kind: "device", state })),
     [ [ "lock", "Locked" ], [ "door", "" ] ]);
   assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ lock: "locked" }), kind: "device", state })),
     [ [ "lock", "Locked" ], [ "door", "" ] ]);
+
+  // A position outside the vocabulary establishes nothing too, so the door row degrades rather than reading as closed, and every spelling of closed reads closed.
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "ajar", lock: "locked" }), kind: "device", state })),
+    [ [ "lock", "Locked" ], [ "door", "" ] ]);
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "closed", lock: "locked" }), kind: "device", state })),
+    [ [ "lock", "Locked" ], [ "door", "Closed" ] ]);
 });
 
 test("the row policy refuses a rex-configured Ultra's door row and serves a dps-configured one", () => {

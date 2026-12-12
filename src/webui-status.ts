@@ -22,7 +22,7 @@ import { AccessApiError, AccessBootstrapError, AccessCertificateError, AccessCli
   tamperState } from "unifi-access";
 import type { Nullable, StatusChoice, StatusChoicesRow, StatusErrorReason, StatusEvent, StatusRow, StatusTextRow } from "homebridge-plugin-utils";
 import { OFFICIAL_API_ABSENT_CODE, accessMethods, composeConnectIdentity, deviceHasCapability, deviceRecord, deviceSerial, dpsSensorEligible, isVehicleGate,
-  membershipRecords, recordAvailable, serialForm } from "./policy.ts";
+  lockReading, membershipRecords, positionReading, recordAvailable, serialForm } from "./policy.ts";
 import { formatErrorMessage, formatSeconds, sameEntries } from "homebridge-plugin-utils";
 import type { DecoratedSerial } from "./policy.ts";
 
@@ -314,29 +314,45 @@ function apiRowValue(capabilities: Pick<AccessCapabilities, "mode" | "official">
   return ((capabilities.mode === "dual") && !capabilities.official) ? "Credentials (API token not accepted)" : API_ROW_VALUES[capabilities.mode];
 }
 
-// Map a door state entry's lock member onto the row vocabulary. The value set is deliberately open: an unfamiliar value reads as locked, the same safe reading the
-// hub's own projection takes, while an absent member is "not established" and renders the placeholder dash through the empty string.
+// Map a door state entry's lock member onto the row vocabulary, through the one reading of that member the hub's own lock takes. A member that establishes neither
+// reading, an absent one or a value outside that vocabulary, renders the placeholder dash through the empty string, as the hub's lock shows no guess for it.
 function lockRowValue(lock: string | undefined): string {
 
-  if(lock === undefined) {
+  switch(lockReading(lock)) {
 
-    return "";
+    case "locked":
+
+      return "Locked";
+
+    case "unlocked":
+
+      return "Unlocked";
+
+    default:
+
+      return "";
   }
-
-  return [ "unlock", "unlocked" ].includes(lock) ? "Unlocked" : "Locked";
 }
 
-// Map a door state entry's position member onto the row vocabulary. An absent member is "not established" and a "none" is the controller positively reporting an
-// unwired sensor - two independent no-evidence readings that both render the placeholder dash - while any other unfamiliar value reads as closed, the same safe
-// reading the hub's own projection takes.
+// Map a door state entry's position member onto the row vocabulary, through the one reading of that member the hub's own position takes. A member that
+// establishes no position renders the placeholder dash through the empty string: an absent one, a "none", which is the controller positively reporting an unwired
+// sensor, and a value outside that vocabulary, which the hub's position does not guess at.
 function dpsRowValue(dps: string | undefined): string {
 
-  if((dps === undefined) || (dps === "none")) {
+  switch(positionReading(dps)) {
 
-    return "";
+    case "open":
+
+      return "Open";
+
+    case "closed":
+
+      return "Closed";
+
+    default:
+
+      return "";
   }
-
-  return (dps === "open") ? "Open" : "Closed";
 }
 
 // Map a tamper reading onto the row vocabulary: the record reporting tampering, reporting none, or never having reported at all - and the third state renders the
