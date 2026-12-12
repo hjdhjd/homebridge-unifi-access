@@ -29,8 +29,8 @@ For the more technically inclined - this plugin has continued to pioneer the Hom
 - **UniFi Access Hub (UA Hub)** - Lock, doorbell, door position sensor (DPS), terminal inputs (REL, REN, REX), and tamper status.
 - **UniFi Access Hub Door Mini (UA Hub Door Mini)** - Lock, door position sensor (DPS), request to exit sensor (REX), and tamper status.
 - **UniFi Access Ultra (UA Ultra)** - Lock, door position sensor (DPS), request to exit sensor (REX), and tamper status.
-- **UniFi Access Enterprise Hub** - Each door port is its own accessory, with a lock and door position sensor (DPS).
-- **UniFi Access Gate (UA Gate)** - Main gate as a garage door opener or lock accessory, side door (pedestrian gate) with its own lock, and door position sensors for both doors.
+- **UniFi Access Enterprise Hub** - Each door it drives is its own accessory, with a lock and door position sensor (DPS).
+- **UniFi Access Gate (UA Gate)** - Vehicle gate as a garage door opener or lock, pedestrian door as a lock, each its own accessory, and door position sensors (DPS).
 - **UniFi Access Readers** - Access method switches to enable or disable individual authentication methods (Face, Hand Wave, Mobile, NFC, PIN, QR, TouchPass), on standalone readers and on hubs with reader functionality.
 
 ### Features
@@ -40,7 +40,7 @@ For the more technically inclined - this plugin has continued to pioneer the Hom
 
 - **Doors presented the way you expect.** Any door can be a lock or a garage door opener in HomeKit, and a garage door opener shows real opening, closing, and stopped states backed by the door position sensor. Accessories tell the truth about availability: while a controller or a device cannot be reached, HomeKit shows it as Not Responding rather than a stale reading.
 
-- **API token support.** Configure a controller with an API token and this plugin works with the official Access API. A token on its own is enough to bring your doors into HomeKit, and it unlocks webhooks, so you can see who unlocked a door and how in HBUA's log and over MQTT, and unlock attribution, so doors unlocked through HomeKit show as *Homebridge* in the Access activity history.
+- **API token support.** Configure a controller with an API token and this plugin works with the official Access API. A token on its own is enough to bring your doors into HomeKit, and it unlocks webhooks, so you can see who unlocked a door and how in HBUA's log and over MQTT, and unlock attribution, so doors unlocked through HomeKit show as *Homebridge* in the Access activity history. The doors of a UA Gate, UA Retrofit Hub or Enterprise hub are the exception: HBUA sees them only with a local user's credentials configured as well.
 
 - **Support for multiple controllers.** This plugin can support multiple UniFi Access controllers. If you have more than one controller, it's easy to add them to this plugin, and integrate them seamlessly into HomeKit.
 

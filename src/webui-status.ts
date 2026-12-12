@@ -21,7 +21,7 @@ import { AccessApiError, AccessBootstrapError, AccessCertificateError, AccessCli
   deviceAccessMethodStates, isHub, isPlainObject, isReader, isSignInRefusal, isTamperCapable, selectController, selectControllerUptime, selectDoorStates,
   tamperState } from "unifi-access";
 import type { Nullable, StatusChoice, StatusChoicesRow, StatusErrorReason, StatusEvent, StatusRow, StatusTextRow } from "homebridge-plugin-utils";
-import { OFFICIAL_API_ABSENT_CODE, accessMethods, composeConnectIdentity, deviceHasCapability, deviceRecord, deviceSerial, discoverDoorLocations, dpsSensorEligible,
+import { OFFICIAL_API_ABSENT_CODE, accessMethods, composeConnectIdentity, deviceHasCapability, deviceRecord, deviceSerial, dpsSensorEligible, isVehicleGate,
   membershipRecords, recordAvailable, serialForm } from "./policy.ts";
 import { formatErrorMessage, formatSeconds, sameEntries } from "homebridge-plugin-utils";
 import type { DecoratedSerial } from "./policy.ts";
@@ -233,7 +233,7 @@ export function classifyStatusError(error: unknown): StatusErrorReason {
 
 // The panel's row identities, a closed union used internally to key the label and sizer records exhaustively. The wire carries a row id as a plain string; this
 // closed union is the plugin's own, so a new row must extend it here and gains its label and sizer entries at compile time rather than becoming a silently dead row.
-export type AccessStatusRowId = "api" | "door" | "lock" | "methods" | "sidedoor" | "sidelock" | "tamper" | "uptime";
+export type AccessStatusRowId = "api" | "door" | "lock" | "methods" | "tamper" | "uptime";
 
 /* Which form each row identity composes in. The wire's text row carries a display value, while its choices row carries a list the panel renders as a read-only
  * checkbox group. Splitting the identities into complementary halves is what keeps each table below exhaustive over exactly the rows it serves - every text row
@@ -242,16 +242,14 @@ export type AccessStatusRowId = "api" | "door" | "lock" | "methods" | "sidedoor"
 type AccessChoicesRowId = "methods";
 type AccessTextRowId = Exclude<AccessStatusRowId, AccessChoicesRowId>;
 
-// The human-readable label for each row identity, in either form. The door row is the one label with a device-class override: a UA Gate names it "Gate" at
-// composition, because that hardware's main door is the gate itself.
+// The human-readable label for each row identity, in either form. The door row is the one label with an override: a UA Gate's vehicle gate names it "Gate" at
+// composition, because that door is the gate itself.
 const STATUS_ROW_LABELS: Record<AccessStatusRowId, string> = {
 
   api: "API",
   door: "Door",
   lock: "Lock",
   methods: "Access Methods",
-  sidedoor: "Side door",
-  sidelock: "Side door lock",
   tamper: "Tamper",
   uptime: "Uptime"
 };
@@ -266,8 +264,6 @@ const STATUS_ROW_SIZERS: Record<AccessTextRowId, string> = {
   api: "Credentials (API token not accepted)",
   door: "Closed",
   lock: "Unlocked",
-  sidedoor: "Closed",
-  sidelock: "Unlocked",
   tamper: "Detected",
   uptime: "999d 23h"
 };
@@ -397,47 +393,28 @@ function accessMethodsRow(device: AccessStateDevice): StatusChoicesRow {
 }
 
 /**
- * One resolved door role's state for the row derivation: the role's presence says the door was discovered, and its `entry` member carries what the state
- * establishes about it - absent where the door has never reported.
- */
-export interface ResolvedDoorEntry {
-
-  entry?: AccessDoorStateEntry;
-}
-
-/**
- * The role-labeled door-state entries a view's resolution supplies to the row derivation. A single-door hub fills `main`, a UA Gate up to both, and a view that
- * resolved no doors supplies neither. The side role's presence is what keys its rows: a discovered side door renders its pair even before it has reported, while an
- * undiscovered one renders nothing.
- */
-export interface ResolvedDoorEntries {
-
-  main?: ResolvedDoorEntry;
-  side?: ResolvedDoorEntry;
-}
-
-/**
  * The row policy's pure derivation: the row set for one view, composed from what the view's kind gives it - a controller view's capability map, or a device view's
- * record and role-labeled resolved door entries - beside the state both arms project. The caller owns the lookups - the resolution layer resolves the door
- * identities at view establishment and the loops look their entries up against the live state - so this function is honestly a pure state projection.
+ * record and its door's state entry - beside the state both arms project. The caller owns the lookups - the resolution layer resolves the door identity at view
+ * establishment and the loops look its entry up against the live state - so this function is honestly a pure state projection.
  *
  * The `kind` member splits the options rather than merely selecting an arm: a controller-as-device view carries the connection's capability map and no door
- * entries, a device view carries its record and entries and no capabilities, and neither arm can be spelled with the other's members. The tag is explicit because
- * a device view can carry no record either - overloading absence would put the controller's rows on a device. A view holds none for an Enterprise parent, a
- * token-only device the census cannot address, an unmanaged device, every device of a token-only client whose device listing was refused, and a device inside a
- * removal window.
+ * entry, a device view carries its record and entry and no capabilities, and neither arm can be spelled with the other's members. The tag is explicit because a
+ * device view can carry no record either - overloading absence would put the controller's rows on a device. A view holds none for a hub membership leaves out, a
+ * hub driving several doors, whose doors are the members, a token-only device the census cannot address, an unmanaged device, every device of a token-only client
+ * whose device listing was refused, and a device inside a removal window.
  *
  * The rows report the DEVICE's truth, never the HomeKit projection: hardware eligibility gates the door row through the shared eligibility statement, and no user
  * preference is consulted - a user who disabled a HomeKit sensor still sees the door's real position in this admin surface. An empty value is the
  * degrade-by-absence rule: the row renders the placeholder dash, matching the library's absent-member semantics.
  *
  * @param options - The view kind and what that kind carries: the connection's capability map for a controller view, or the viewed device's record (absent for
- * each recordless view named above) and the resolved entries for a device view, beside the state each arm projects.
+ * each recordless view named above) and its door's state entry (absent where it resolved no door or its door has never reported) for a device view, beside the
+ * state each arm projects.
  *
  * @returns The composed row set.
  */
 export function composeStatusRows(options: { capabilities: Pick<AccessCapabilities, "mode" | "official">; kind: "controller"; state: AccessState } |
-  { device: AccessStateDevice | undefined; entries: ResolvedDoorEntries; kind: "device"; state: AccessState }): StatusRow[] {
+  { device: AccessStateDevice | undefined; entry: AccessDoorStateEntry | undefined; kind: "device"; state: AccessState }): StatusRow[] {
 
   // The controller arm: the console's own view states which API surfaces its connection reached, then its uptime, advancing on the library's refresh cadence.
   if(options.kind === "controller") {
@@ -445,7 +422,7 @@ export function composeStatusRows(options: { capabilities: Pick<AccessCapabiliti
     return [ statusRow("api", apiRowValue(options.capabilities)), statusRow("uptime", uptimeRowValue(selectControllerUptime(options.state))) ];
   }
 
-  const { device, entries } = options;
+  const { device, entry } = options;
 
   // A device the state holds no record for, in any of the recordless views the doc comment above names, has no facts to project. The panel's identity rows and
   // status label carry the view.
@@ -461,26 +438,12 @@ export function composeStatusRows(options: { capabilities: Pick<AccessCapabiliti
     return isReader(device) ? [accessMethodsRow(device)] : [];
   }
 
-  const gate = device.device_type === "UGT";
-  const main = entries.main?.entry;
-  const rows: StatusRow[] = [statusRow("lock", lockRowValue(main?.lock))];
+  const rows: StatusRow[] = [statusRow("lock", lockRowValue(entry?.lock))];
 
-  /* The door row. A UA Gate offers it on the strength of the hardware being a gate - the same rule its HomeKit sensor follows - and labels it for what it drives;
-   * every other family answers through the shared eligibility statement, with an ineligible family's row degrading to the placeholder dash rather than vanishing.
+  /* The door row, answered through the shared eligibility statement - the same rule the door's HomeKit position sensor follows - with an ineligible door's row
+   * degrading to the placeholder dash rather than vanishing. A UA Gate's vehicle gate is always eligible and is labeled for what it drives.
    */
-  if(gate) {
-
-    rows.push(statusRow("door", dpsRowValue(main?.dps), "Gate"));
-  } else {
-
-    rows.push(statusRow("door", dpsSensorEligible({ device, entry: main }) ? dpsRowValue(main?.dps) : ""));
-  }
-
-  // The side pair, present only where a side door was discovered.
-  if(entries.side !== undefined) {
-
-    rows.push(statusRow("sidelock", lockRowValue(entries.side.entry?.lock)), statusRow("sidedoor", dpsRowValue(entries.side.entry?.dps)));
-  }
+  rows.push(statusRow("door", dpsSensorEligible({ device, entry }) ? dpsRowValue(entry?.dps) : "", isVehicleGate(device) ? "Gate" : STATUS_ROW_LABELS.door));
 
   // The tamper row follows the hardware capability, and the capability and the reading behind it are both the library's own.
   if(isTamperCapable(device)) {
@@ -518,8 +481,8 @@ export interface StatusFeedHubHandle {
 
 /**
  * The client surface the feed consumes - the state store, the connection monitor, the connect-established capabilities the controller row reads its API row from,
- * the two handle lookups the resolution layer reads a record's identity through (a hub's own handle, and one door-serving port of an Enterprise hub by the port's
- * own identity), and disposal. The capabilities member is narrowed to the facts the row policy renders, so the port stays a statement of what the feed actually
+ * the handle lookups the resolution layer reads a record's identity through (a hub's own handle, and one door of a hub driving several by that door's own
+ * identity), and disposal. The capabilities member is narrowed to the facts the row policy renders, so the port stays a statement of what the feed actually
  * consumes. The real client satisfies it as-is; a test supplies a stub wrapped around a real state store.
  */
 export interface StatusFeedClient {
@@ -574,25 +537,16 @@ interface RegistryEntry {
   verifyTls?: boolean;
 }
 
-/**
- * A view's role-labeled door-location resolution: a single-door hub fills `main`, a UA Gate may fill both, and a view with no door rows carries the empty object.
- * Computed fresh at every view establishment and immutable for the view's life - a device whose door topology changes mid-view picks the fresh resolution up at the
- * next view request, the panel's own re-request cadence.
- */
-export interface ResolvedDoors {
-
-  main?: string;
-  side?: string;
-}
-
 /* What a live view is about: the view kind (the controller-as-device arm or an ordinary device), the viewed device's record identity where the state holds one, and
- * the role-labeled door resolution. This is loop wiring rather than target state - it lives on the view's closures, bounded by the same signal.
+ * the door that device drives, where it drives one. The door is resolved fresh at every view establishment and is immutable for the view's life - a device whose
+ * door changes mid-view picks the fresh resolution up at the next view request, the panel's own re-request cadence. This is loop wiring rather than target state -
+ * it lives on the view's closures, bounded by the same signal.
  */
 interface ViewSubject {
 
   deviceId?: string;
+  doorId?: string;
   kind: "controller" | "device";
-  resolvedDoors: ResolvedDoors;
 }
 
 /* The one ACTIVE target, a discriminated union over the view lifecycle's phases. The phase split is structural: the establish path holds a session before any
@@ -601,7 +555,7 @@ interface ViewSubject {
  */
 type StatusViewTarget =
   { address: string; phase: "connecting"; serial: DecoratedSerial; session: number; signal: AbortSignal } |
-  { address: string; client: StatusFeedClient; phase: "live"; resolvedDoors: ResolvedDoors; serial: DecoratedSerial; session: number; signal: AbortSignal };
+  { address: string; client: StatusFeedClient; doorId?: string; phase: "live"; serial: DecoratedSerial; session: number; signal: AbortSignal };
 
 /**
  * The Access status feed: the connect-on-view adapter between the shared status protocol and a UniFi Access controller. Constructed once per custom-UI child
@@ -809,8 +763,8 @@ export class AccessStatusFeed {
 
   /* Establish the live view over a connected or kept client: the one site that writes a live-phase target. The resolution layer runs here on EVERY establishment -
    * the fresh-connect promotion and the same-controller reuse alike - so the door resolution is computed fresh for the view's serial and immutable for the view's
-   * life. What follows the promotion is the view's whole running machinery: the snapshot and availability truth pushes, the per-role door loops, the device loop,
-   * the controller arm, and the connection wiring, every one of it bounded by the view's signal.
+   * life. What follows the promotion is the view's whole running machinery: the snapshot and availability truth pushes, the door loop, the device loop, the
+   * controller arm, and the connection wiring, every one of it bounded by the view's signal.
    */
   #establishView(options: { client: StatusFeedClient; entry: RegistryEntry; serial: DecoratedSerial; session: number; teardown: AbortController }): void {
 
@@ -819,7 +773,7 @@ export class AccessStatusFeed {
     const signal = teardown.signal;
     const subject = this.#resolveView(client, entry, serial);
 
-    this.#target = { address: entry.address, client, phase: "live", resolvedDoors: subject.resolvedDoors, serial, session, signal };
+    this.#target = { address: entry.address, client, doorId: subject.doorId, phase: "live", serial, session, signal };
 
     // The last row list this view pushed, shared by the loops and the connection handlers so every diff and every re-push reads one truth.
     let lastRows = this.#composeViewRows(client, subject);
@@ -920,18 +874,12 @@ export class AccessStatusFeed {
       }
     };
 
-    /* The door loops: one per present role, each observing its RESOLVED entry rather than the whole map. The per-entry selector gets per-door granularity for
-     * free, because the reducer preserves an unchanged entry's reference while rebuilding the map - an unrelated door's change never wakes these observers. A
-     * tuple-shaped selector is deliberately absent: a selector minting a fresh array every call compares unequal every time and wakes on every dispatch.
+    /* The door loop, observing the RESOLVED entry rather than the whole map. The per-entry selector gets per-door granularity for free, because the reducer preserves
+     * an unchanged entry's reference while rebuilding the map - an unrelated door's change never wakes this observer.
      */
-    for(const role of [ "main", "side" ] as const) {
+    if(subject.doorId !== undefined) {
 
-      const doorId = subject.resolvedDoors[role];
-
-      if(doorId === undefined) {
-
-        continue;
-      }
+      const doorId = subject.doorId;
 
       void runLoop(client.state.observe((state) => selectDoorStates(state).get(doorId), { signal }));
     }
@@ -1024,26 +972,24 @@ export class AccessStatusFeed {
     }, { once: true });
   }
 
-  /* The RESOLUTION layer: resolve the viewed device's door location ids once, at view establishment, where the live client legitimately is. A hub arm resolves
-   * through the handle the client answers for the record's identity - a hub's own handle, or one port of an Enterprise hub, whose doorId is that port's own door
-   * by the library's construction - and that handle's doorId getter is read inside a try/catch that absorbs a ReferenceError as the removal-window shape, exactly
-   * as the plugin's own guarded door-state read does: an absorbed throw resolves to no door ids, and anything else is a real fault that must surface. A UA Gate
-   * resolves main and side through the shared discovery heuristic, on the hardware class alone - the panel reports device truth, never the HomeKit projection, so
-   * no user preference gates the side arm here. A token-only client has hub handles and census records, so a hub resolves its door from the location its record
-   * names and the door and lock rows render from the official door state.
+  /* The RESOLUTION layer: resolve the viewed device's door once, at view establishment, where the live client legitimately is. A hub resolves through the handle
+   * the client answers for the record's identity - a hub's own handle, or one door of a hub driving several, whose doorId is that door by the library's
+   * construction - and that handle's doorId getter is read inside a try/catch that absorbs a ReferenceError as the removal-window shape, exactly as the plugin's own
+   * guarded door-state read does: an absorbed throw resolves to no door, and anything else is a real fault that must surface. A token-only client has hub handles
+   * and census records, so a hub resolves its door from the location its record names and the door and lock rows render from the official door state.
    */
   #resolveView(client: StatusFeedClient, entry: RegistryEntry, serial: DecoratedSerial): ViewSubject {
 
     // The controller-as-device goes through its controller's client and the row policy's controller arm serves it - no door resolution applies.
     if(serial === entry.controllerSerial) {
 
-      return { kind: "controller", resolvedDoors: {} };
+      return { kind: "controller" };
     }
 
     const state = client.state.snapshot();
-    /* The walk is the membership statement, so a view resolves exactly the devices the plugin projects: a port's decorated serial finds that port's own record,
-     * while the building-hosted Enterprise parent - which becomes no device at all - finds nothing and degrades to the recordless view below. A record whose
-     * census established no hardware identity is no member either, so nothing here is ever compared against a serial composed from nothing.
+    /* The walk is the membership statement, so a view resolves exactly the devices the plugin projects: a door's decorated serial finds that door's own record,
+     * while a hub membership leaves out, or one driving several doors - which becomes no device of its own - finds nothing and degrades to the recordless view below.
+     * A record whose census established no hardware identity is no member either, so nothing here is ever compared against a serial composed from nothing.
      */
     let record: (AccessStateDevice & { mac: string }) | undefined;
 
@@ -1059,25 +1005,7 @@ export class AccessStatusFeed {
 
     if(record === undefined) {
 
-      return { kind: "device", resolvedDoors: {} };
-    }
-
-    if(record.device_type === "UGT") {
-
-      const discovered = discoverDoorLocations({ device: record, doors: [...state.doors.values()], sideDoorEligible: true });
-      const resolvedDoors: ResolvedDoors = {};
-
-      if(discovered.mainDoorLocationId !== undefined) {
-
-        resolvedDoors.main = discovered.mainDoorLocationId;
-      }
-
-      if(discovered.sideDoorLocationId !== undefined) {
-
-        resolvedDoors.side = discovered.sideDoorLocationId;
-      }
-
-      return { deviceId: record.unique_id, kind: "device", resolvedDoors };
+      return { kind: "device" };
     }
 
     if(isHub(record)) {
@@ -1086,14 +1014,12 @@ export class AccessStatusFeed {
 
       try {
 
-        const doorId = handle?.doorId;
-
-        return { deviceId: record.unique_id, kind: "device", resolvedDoors: (doorId === undefined) ? {} : { main: doorId } };
+        return { deviceId: record.unique_id, doorId: handle?.doorId, kind: "device" };
       } catch(error) {
 
         if(error instanceof ReferenceError) {
 
-          return { deviceId: record.unique_id, kind: "device", resolvedDoors: {} };
+          return { deviceId: record.unique_id, kind: "device" };
         }
 
         throw error;
@@ -1101,36 +1027,25 @@ export class AccessStatusFeed {
     }
 
     // A reader carries no door state.
-    return { deviceId: record.unique_id, kind: "device", resolvedDoors: {} };
+    return { deviceId: record.unique_id, kind: "device" };
   }
 
-  // Compose the view's current row list: the resolution's role-labeled entries looked up against the live state, handed to the pure derivation. The two view kinds
-  // build their own options literal, because each kind's arm is spelled in members the other arm does not have.
+  // Compose the view's current row list: the resolved door's entry looked up against the live state, handed to the pure derivation. Each view kind builds
+  // its own options literal, because each kind's arm is spelled in members no other arm has.
   #composeViewRows(client: StatusFeedClient, subject: ViewSubject): StatusRow[] {
 
     const state = client.state.snapshot();
 
     // The controller arm reads the capability map off the client that serves the view, which is the connection's own verified account of the legs it holds and
-    // whether its official path opened. No door resolution applies to a controller view, so none of the entry lookups below run for it.
+    // whether its official path opened. No door resolution applies to a controller view, so the entry lookup below never runs for it.
     if(subject.kind === "controller") {
 
       return composeStatusRows({ capabilities: client.capabilities, kind: "controller", state });
     }
 
-    const doorStates = selectDoorStates(state);
-    const entries: ResolvedDoorEntries = {};
+    const entry = (subject.doorId === undefined) ? undefined : selectDoorStates(state).get(subject.doorId);
 
-    if(subject.resolvedDoors.main !== undefined) {
-
-      entries.main = { entry: doorStates.get(subject.resolvedDoors.main) };
-    }
-
-    if(subject.resolvedDoors.side !== undefined) {
-
-      entries.side = { entry: doorStates.get(subject.resolvedDoors.side) };
-    }
-
-    return composeStatusRows({ device: (subject.deviceId === undefined) ? undefined : deviceRecord(subject.deviceId, state), entries, kind: "device", state });
+    return composeStatusRows({ device: (subject.deviceId === undefined) ? undefined : deviceRecord(subject.deviceId, state), entry, kind: "device", state });
   }
 
   /* The one emit chokepoint every frame funnels through. It stamps nothing; it enforces the wire contract's session-identity rule - the current session is the

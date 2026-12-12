@@ -5,15 +5,13 @@
 import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT } from "../controller/events.ts";
 import { ACCESS_UNLOCK_ACTOR, ACCESS_WEBHOOK_EVENTS } from "../settings.ts";
 import { AccessAbortedError, AccessCapabilityError, AccessClient, AccessDeclinedError, accessMethodStates, deviceAccessMethodStates, isHub, isReader,
-  isTamperCapable, portBindings, tamperState, terminalInput } from "unifi-access";
+  isTamperCapable, tamperState, terminalInput } from "unifi-access";
 import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessHub as AccessHubProjection, AccessMethod, AccessStateDevice,
-  AccessStateDoor, AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
-import type { AcquireServiceResult, Nullable } from "homebridge-plugin-utils";
+  AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
 import type { CharacteristicValue, Service } from "homebridge";
 import type { DoorServiceType, HubSensorName, LogEventName } from "../policy.ts";
-import { accessMethodChoices, accessMethods, describeUnlock, deviceHasCapability, discoverDoorLocations, doorbellOutcome, doorbellReaderId, doorbellRingAllowed,
-  doorbellTriggerAction, dpsSensorEligible, gateDoorRelayKey, hubSensorChoices, lockCommandRule, logEventChoices, resolveDoorService,
-  unlockAttribution } from "../policy.ts";
+import { accessMethodChoices, accessMethods, describeUnlock, deviceHasCapability, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction,
+  dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, logEventChoices, resolveDoorService, unlockAttribution } from "../policy.ts";
 import { capabilityGate, findService, formatErrorMessage, getServiceName, guardedDispatch, presenceChanged, updateServices,
   validCharacteristic } from "homebridge-plugin-utils";
 import type { AccessAccessory } from "../types.ts";
@@ -21,6 +19,7 @@ import type { AccessConsumedWebhookDelivery } from "./device.ts";
 import type { AccessController } from "../controller/controller.ts";
 import { AccessDevice } from "./device.ts";
 import { AccessReservedNames } from "../types.ts";
+import type { AcquireServiceResult } from "homebridge-plugin-utils";
 import { mqttTopics } from "../mqtt.ts";
 
 /* The access method state a reader's switches read, one model per device serving both client identities. The values map is keyed by the library's name for each
@@ -70,8 +69,8 @@ type AccessHubTopic = Exclude<keyof typeof mqttTopics & string, "availability" |
  * momentary topic - a ring and its end, an unlock and who performed it - never is, because a replayed event is the event happening a second time. The record names
  * every hub topic, so a topic added to the catalog fails compilation here until its kind is decided, and the held state topics' type is read off it.
  */
-const HELD_STATE = { doorbell: false, dps: true, lock: true, rel: true, ren: true, rex: true, sidedoorDps: true, sidedoorLock: true, sidedoorUnlock: false,
-  tamper: true, unlock: false } as const satisfies Readonly<Record<AccessHubTopic, boolean>>;
+const HELD_STATE = { doorbell: false, dps: true, lock: true, rel: true, ren: true, rex: true, tamper: true,
+  unlock: false } as const satisfies Readonly<Record<AccessHubTopic, boolean>>;
 
 // A hub topic reporting held state, which the hub's payload reader answers for and a broker session restates.
 type AccessStateTopic = { [K in AccessHubTopic]: (typeof HELD_STATE)[K] extends true ? K : never }[AccessHubTopic];
@@ -93,9 +92,6 @@ const HUB_SENSOR_DOMAIN = hubSensorChoices().map(choice => choice.value);
 
 // The HomeKit-facing name of the door position sensor. It sits beside the table above rather than in it, because everything else about it diverges.
 const DPS_LABEL = "Door Position Sensor";
-
-// The HomeKit-facing name of the side door position sensor, beside the main door's for the same reason.
-const SIDE_DOOR_DPS_LABEL = "Side Door Position Sensor";
 
 /* Which pass a configure path is running as. At adoption, the services the accessory arrived carrying - restored from Homebridge's accessory cache with the values
  * they last held and none of their handlers - have been dressed by nobody, so every service the pass acquires is dressed: its handlers, its primary marking, and its
@@ -144,16 +140,10 @@ type DoorTransition = DoorRunning | { phase: "commanded"; running: DoorRunning; 
 
 /* What a door command needs before it can dispatch: the verb its lines name, the door as the user hears it, and the control surface the command goes through.
  * Carrying the surface here is what makes it non-optional where the command dispatches, so a command body cannot express a state the preamble already refused.
- * A gate's commands address a door by identity as well, which the gate form adds, so a gate path receives that identity by type and re-checks nothing.
+ * A gate's commands address their door by identity as well, which the gate form adds, so a gate path receives that identity by type and re-checks nothing.
  */
 interface DoorCommandTarget { action: string; doorName: string; hub: AccessHubProjection }
 interface GateDoorTarget extends DoorCommandTarget { doorId: string }
-
-/* One door this hub drives: the identity the client's door-state map keys its reading by, and whether it is the side door of a UA Gate. Carrying the two together
- * is what lets one enumeration answer for hardware that drives a single door and for hardware that drives two, so every reader takes the side-door question from
- * the same place it took the identity.
- */
-interface DrivenDoor { isSideDoor: boolean; locationId: string }
 
 // Constants for timing.
 // How long a UA Gate's unlock window stays open before the auto-relock settles the lock back to secured. The controller reports no relock event of its own for
@@ -170,8 +160,12 @@ const DOORBELL_TRIGGER_RECONCILE_DELAY_MS = 5000;
 // How long a UA Gate is given to travel when no duration has been configured for it. A gate's motion is short and much the same from one installation to the next,
 // where a garage door's travel time varies with the door, so a default serves the one and not the other.
 const GATE_TRANSITION_DURATION_MS = 5000;
-// The key the main door's transition timer is tracked under. It is stated once so the arm, the re-arm, and the cancel can never name different timers.
+// The key the door's transition timer is tracked under. It is stated once so the arm, the re-arm, and the cancel can never name different timers.
 const DOOR_TRANSITION_TIMER_KEY = "door-transition";
+/* The key a UA Gate door's pending relock is tracked under. One door, one relock intent: a HomeKit unlock and a remote unlock arrive under the same key, so the
+ * newest relock replaces whatever was pending rather than stacking beside it, and an opening window and the close that ends it can never name different timers.
+ */
+const RELOCK_TIMER_KEY = "relock";
 
 /* One UniFi Access hub or reader as a HomeKit accessory: its door presentation, sensors, triggers, access method switches, doorbell, and MQTT surface, all driven
  * from the controller's live state.
@@ -180,8 +174,6 @@ export class AccessHub extends AccessDevice {
 
   private _hkDpsState: CharacteristicValue;
   private _hkLockState: CharacteristicValue;
-  private _hkSideDoorDpsState: CharacteristicValue;
-  private _hkSideDoorLockState: CharacteristicValue;
   private readonly doorbellGuardFilter: readonly string[];
   // The request id of the ring that is standing, or null while the doorbell is quiet; the trigger switch and the get topic mirror it, and only a cancel naming it
   // ends the ring.
@@ -198,16 +190,11 @@ export class AccessHub extends AccessDevice {
   #accessMethodState: AccessMethodState;
   // Whether a door-state delivery is still applying its readings, which is what holds the opener's own update until both of them have landed.
   #doorStateApplying: boolean;
-  // Where the main door's travel stands. Only the main door has an opener, so only the main door runs a machine.
+  // Where the door's travel stands, which only a door presented as a garage door opener runs a machine for.
   #doorTransition: DoorTransition;
   // The access method values the last applied configuration-row fold produced, or undefined until one has applied. Holding it is what lets a record restating
   // rows we have already folded be told from one carrying news.
   #foldedConfigValues: Map<AccessMethod, boolean> | undefined;
-  /* The doors a UA Gate drives, as discovery last resolved them - the one value every reader of a gate's identities takes. Discovery alone writes it, and it also
-   * reads it directly, as the enumeration a pass compares against; every other reader reaches it through #drivenDoors. It is held as the enumeration itself rather
-   * than as the two identities behind it so the door-state delivery every hub on the controller receives reads it without building one.
-   */
-  #gateDoors: readonly DrivenDoor[];
   /* Which pass the next switch loop runs as. The loop's first seeded run is the switches' adoption whatever call reached it, because a record carrying configuration
    * rows seeds synchronously at construction and one carrying none seeds from the settings read, so the pass is held here rather than read from the call site. It
    * flips once the loop has run, and it dies with the instance, so a hub re-adopted on the same accessory dresses every switch again - which is what the handlers
@@ -231,13 +218,9 @@ export class AccessHub extends AccessDevice {
 
     super(controller, projection, accessory, admission, hubProjection);
 
-    // The readings a door starts from before the door-state map is consulted: the main position is assumed closed, and the locks and the side door's position are
-    // read from the record's relay and terminal rows where the hardware carries them, and secured or closed otherwise. The door-state map settles them afterwards,
-    // through configureDevice() for a single-door hub and through initializeDoorStates() for a UA Gate.
+    // The readings a door starts from before the door-state map is consulted, closed and secured, which configureDevice() settles from the map below.
     this._hkDpsState = this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED;
-    this._hkLockState = this.hubLockState;
-    this._hkSideDoorDpsState = this.hubSideDoorDpsState;
-    this._hkSideDoorLockState = this.hubSideDoorLockState;
+    this._hkLockState = this.hap.Characteristic.LockCurrentState.SECURED;
     this.doorbellGuardFilter = this.getFeatureValueList("Hub.Doorbell.DoorGuards");
     this.lockDelayInterval = this.getFeatureNumber("Hub.LockDelayInterval") ?? undefined;
     this.doorbellRingRequestId = null;
@@ -250,7 +233,6 @@ export class AccessHub extends AccessDevice {
     // A door we have not been asked to move is standing still, which is the only honest reading before anything has been commanded.
     this.#doorTransition = { phase: "idle" };
     this.#foldedConfigValues = undefined;
-    this.#gateDoors = [];
     // No switch loop has run on this instance, so the first one is the switches' adoption.
     this.#switchPass = { initialized: false };
     // No topic's evidence has been weighed until configureDevice() adopts it below.
@@ -282,16 +264,13 @@ export class AccessHub extends AccessDevice {
 
   /* Configure device-specific settings for this device.
    *
-   * This runs once, from the constructor, so what lands here is the settings a hub reads at adoption and keeps for the life of the accessory: the side door's own
-   * setting, and which event categories are announced in the log. The sensor selection is deliberately not among them - it is read at the gate instead, for the
-   * reason the helper below states.
+   * This runs once, from the constructor, so what lands here is the settings a hub reads at adoption and keeps for the life of the accessory: which event categories
+   * are announced in the log. The sensor selection is deliberately not among them - it is read at the gate instead, for the reason the helper below states.
    */
   protected override configureHints(): boolean {
 
     // Configure our parent's hints.
     super.configureHints();
-
-    this.hints.hasSideDoor = (this.uda.device_type === "UGT") && this.hasFeature("Hub.SideDoor");
 
     /* The cast states what the engine already guarantees: a domain-narrowed read answers members of the domain it was handed and nothing else, and the domain
      * here is the member table those names are derived from. Holding the selection as a set of the member type is what lets every logging site below name its
@@ -323,23 +302,20 @@ export class AccessHub extends AccessDevice {
   }
 
   /* Whether this device's model offers any contact sensor at all, read through the same list the settings page narrows its own picker with, so the hub and the
-   * page agree on what a model carries rather than each deciding for itself.
-   *
-   * The model is resolved rather than read off the record, because a record the official API answers with carries a device type and no display model of its own,
-   * and a bare read would answer that every token-reached hub offers nothing.
+   * page agree on what a model carries rather than each deciding for itself. The list reads the hardware model from the device type, which a record carries
+   * whichever surface answered it.
    *
    * @returns True when the model drives at least one member of the sensor table.
    */
   #offersSensors(): boolean {
 
-    // eslint-disable-next-line camelcase
-    return hubSensorChoices({ capabilities: this.uda.capabilities, display_model: this.controller.resolveDeviceModel(this.uda) }).length > 0;
+    return hubSensorChoices(this.uda).length > 0;
   }
 
   // The HomeKit service the door is presented through, resolved from the configured choice against this hub's hardware on every read.
   private get doorServiceType(): DoorServiceType {
 
-    return resolveDoorService({ choice: this.getFeatureValue("Hub.Door.Service"), deviceType: this.uda.device_type });
+    return resolveDoorService({ choice: this.getFeatureValue("Hub.Door.Service"), device: this.uda });
   }
 
   // Convert lock string value to HomeKit LockCurrentState. The parameter is a plain string because the door state map's own vocabulary is deliberately open, and this
@@ -367,212 +343,12 @@ export class AccessHub extends AccessDevice {
     return state === this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED;
   }
 
-  /* The doors a UA Gate drives, resolved from the record's published port bindings and the live topology through the policy module's shared statement, with the
-   * side arm gated on the user's side-door preference. It answers the doors whose identity this resolution moved, so the caller can seed exactly those, and a
-   * topology the client has not learned yet leaves the last resolution standing rather than withdrawing every door behind it.
-   *
-   * The policy is handed the roles this resolution last landed on, on every pass past adoption and never on adoption itself. It keeps them through a record carrying no
-   * relay data, and such a record binding no known door moves nothing and fills nothing. The instance holds them and nothing persists them, so a restart adopts and
-   * guesses afresh. A first pass that finds no doors returns before reaching the policy, so a later pass finding doors on a record saying nothing leaves the roles vacant
-   * until a record binds a known door or carries relay data...that is the cost of a silent record never choosing a door, and a role such a record leaves empty refuses
-   * rather than guesses.
-   *
-   * A role whose occupant changed - a door moved into it, or the role withdrawn outright - takes the relock window opened for the door that left with it. A window
-   * of ours belongs to the door it was opened for, and one left standing would relock whichever door now holds the role, or services standing at their last
-   * reading. The registry's clear does nothing to an unarmed key, so the construction pass retires nothing.
-   *
-   * A door identity moving mid-run is a lifecycle event, which is what earns each one a line. Adoption says no such move, because its previous enumeration is the empty
-   * seed, so every door it resolves counts as moved, and an adoption is not a transition anyone observed. An adoption whose bindings named its roles says each door once
-   * at info level instead, so a user reads which door each control drives. A pass that moved a role, adoption included, also says what the bindings were and what they
-   * resolved to, so a field report carries its own evidence. An adoption that resolved no role says the same, because it moved nothing and would otherwise leave the gate
-   * silent until its first refused command. Roles the bindings named are said at debug level. Roles that were guessed are said as a warning, because a guessed door can
-   * be the wrong one and only the user can tell.
-   *
-   * @param options - The pass this discovery is running as.
-   *
-   * @returns The doors whose identity this discovery moved.
-   */
-  private discoverDoorIds({ initialized }: ConfigurePass): readonly DrivenDoor[] {
-
-    const doors: AccessStateDoor[] = [...this.controller.client.state.snapshot().doors.values()];
-
-    if(doors.length === 0) {
-
-      if(!initialized) {
-
-        this.log.warn("The controller reports no doors, so this hub's door events cannot be matched to a door.");
-      }
-
-      return [];
-    }
-
-    // The name the topology carries for a door, read by every line below that names one. An empty name answers as it stands and only a door the topology lacks
-    // answers undefined, so each line keeps its own fallback for that case rather than this lookup choosing one for all of them.
-    const topologyName = (locationId: string): string | undefined => doors.find(door => door.unique_id === locationId)?.name;
-
-    const discovered = discoverDoorLocations({ device: this.uda, doors: doors,
-      held: initialized ? { mainDoorLocationId: this.#gateDoor(false), sideDoorLocationId: this.#gateDoor(true) } : undefined,
-      sideDoorEligible: this.hints.hasSideDoor });
-    const previous = this.#gateDoors;
-    const next: DrivenDoor[] = [];
-
-    if(discovered.mainDoorLocationId) {
-
-      next.push({ isSideDoor: false, locationId: discovered.mainDoorLocationId });
-    }
-
-    if(discovered.sideDoorLocationId) {
-
-      next.push({ isSideDoor: true, locationId: discovered.sideDoorLocationId });
-    }
-
-    this.#gateDoors = next;
-
-    const moved: DrivenDoor[] = [];
-    let changed = false;
-
-    for(const isSideDoor of [ false, true ]) {
-
-      const departing = previous.find(door => door.isSideDoor === isSideDoor);
-      const arriving = next.find(door => door.isSideDoor === isSideDoor);
-
-      if(departing?.locationId === arriving?.locationId) {
-
-        continue;
-      }
-
-      changed = true;
-      this.timers.clear(this.#relockTimerKey(isSideDoor));
-
-      const role = isSideDoor ? "side door" : "main door";
-
-      if(!arriving) {
-
-        if(initialized) {
-
-          this.log.warn("The controller no longer reports a door for the gate's " + role + "; its accessories keep the last state they showed.");
-        }
-
-        continue;
-      }
-
-      moved.push(arriving);
-
-      if(initialized) {
-
-        // Every role names a door the topology carries, so the lookup always answers here and the identity beside it exists only for the type.
-        this.log.info("The gate's " + role + " is now " + (topologyName(arriving.locationId) ?? arriving.locationId) + ".");
-      }
-    }
-
-    /* The bindings are read here rather than handed back by the policy, which answers with the door identities and what decided them, and only on a pass that
-     * moved a role or an adoption that resolved none. Each binding renders as the name the controller wrote beside it, its port, its relay, and its door, with an absent
-     * name, port or relay said as such, and each line below carries that one rendering.
-     */
-    if(changed || (!initialized && !next.length)) {
-
-      const bindings = portBindings(this.uda).map(binding => (binding.name ?? "unnamed") + " on " + (binding.port ?? "an unnamed port") + " with " +
-        (binding.relayKey ?? "an unnamed relay") + " bound to " + binding.doorId);
-      const renderedBindings = bindings.length ? bindings.join(", ") : "none";
-      const mainDoor = next.find(door => !door.isSideDoor)?.locationId;
-      const sideDoor = next.find(door => door.isSideDoor)?.locationId;
-
-      if(discovered.basis === "guess") {
-
-        // The warning names every door by its topology name and identity, so a user can check each one against the controller, and by its identity alone where
-        // the topology has not learned it.
-        const describeDoor = (locationId?: string): string => {
-
-          if(!locationId) {
-
-            return "no door";
-          }
-
-          const name = topologyName(locationId);
-
-          return name ? (name + " (" + locationId + ")") : locationId;
-        };
-
-        this.log.warn("Unable to tell this gate's doors apart from its port bindings, so its main door was matched to %s and its side door to %s. If both are " +
-          "right, there is nothing to do. The port bindings are %s, the device's door is %s, and its location is %s.", describeDoor(mainDoor), describeDoor(sideDoor),
-        renderedBindings, describeDoor(this.uda.door?.unique_id), describeDoor(this.uda.location_id));
-      } else {
-
-        this.log.debug("Gate doors resolved from the port bindings (%s) to main door %s and side door %s.", renderedBindings, mainDoor ?? "none", sideDoor ?? "none");
-
-        /* Which door each control drives is a lifecycle fact a user reads at startup, so it is said at info level, and once, on the construction pass: every later
-         * pass that moves a role says so through its own "is now" line. A trusted resolution always names its main door, so the test of it is for the type alone.
-         */
-        if(!initialized && mainDoor) {
-
-          if(sideDoor) {
-
-            this.log.info("The gate's main door is %s and its side door is %s.", topologyName(mainDoor) ?? mainDoor, topologyName(sideDoor) ?? sideDoor);
-          } else {
-
-            this.log.info("The gate's main door is %s.", topologyName(mainDoor) ?? mainDoor);
-          }
-        }
-      }
-    }
-
-    return moved;
-  }
-
-  /* Seed our door states from the client's door state map, which every connect mode populates. The door topology records carry no status of their own - position and
-   * lock live in the door state map, keyed by the door's own identity - so this is where the answer is. A door the controller has said nothing about, or one whose
-   * entry is silent on a member, falls back to closed and secured, the safe reading before anything has been heard.
-   *
-   * Every seed here reaches HomeKit rather than the backing field alone. This runs after the services are configured, and the relay rows they were built from can
-   * disagree with what the door state map says - so a characteristic left holding the record's reading would render a stale door until that door next moved. The
-   * locks go through their setters, whose early return on an agreeing reading makes the two sources agreeing cost nothing; the side door's position has no accessor pair,
-   * so it takes the file's own idiom for that field - the assignment followed by an explicit push. Adoption stays silent throughout, with no MQTT tail and no log
-   * line, because a reading we are seeing for the first time is not a transition anyone observed. A pass past adoption states each moved door's lock topic and writes no
-   * log line, because a subscriber still holds the reading of the door that left the role.
-   *
-   * It seeds exactly the doors it is handed, which is every door a gate drives at construction and whichever doors a rebind moved afterwards.
-   *
-   * @param doors - The doors to seed.
-   * @param pass  - The pass this seed is running as.
-   */
-  private initializeDoorStates(doors: readonly DrivenDoor[], { initialized }: ConfigurePass): void {
-
-    for(const door of doors) {
-
-      const entry = this.#doorEntry(door.locationId);
-
-      if(door.isSideDoor) {
-
-        this._hkSideDoorDpsState = this.toDpsState(entry?.dps ?? "close");
-        this.setContactSensorState(AccessReservedNames.CONTACT_DPS_SIDE, this._hkSideDoorDpsState);
-        this.hkSideDoorLockState = this.toLockState(entry?.lock ?? "lock");
-      } else {
-
-        this.hkDpsState = this.toDpsState(entry?.dps ?? "close");
-        this.hkLockState = this.toLockState(entry?.lock ?? "lock");
-
-        // Update the door service.
-        if(this.doorServiceType === "GarageDoorOpener") {
-
-          this.updateDoorServiceState(false);
-        }
-      }
-
-      if(initialized) {
-
-        this.#publishTopic({ key: door.isSideDoor ? "sidedoorLock" : "lock" });
-      }
-    }
-  }
-
   /* Every evidence-gated and capability-gated service this hub offers, configured from the record as it stands. It runs once at construction and again on every
-   * device update, so a capability appearing or disappearing, a port rebound in Access whose record carries its relay data, and a wiring change all reach HomeKit
-   * without a restart.
+   * device update, so a capability appearing or disappearing and a wiring change both reach HomeKit without a restart.
    *
-   * A UA Gate re-resolves its doors first, so every service below reads the current enumeration, and the doors that moved are seeded last, once their services
-   * exist. The order within is the construction order the position sensor's dependency fixes: the terminal inputs before the lock, so the position sensor exists
-   * when a garage door opener derives its state from it. Each path is silent on repeat by construction, so a pass over a record that did not change costs a
-   * handful of service lookups and feature option reads, and writes nothing.
+   * The order within is the construction order the position sensor's dependency fixes: the terminal inputs before the lock, so the position sensor exists when a
+   * garage door opener derives its state from it. Each path is silent on repeat by construction, so a pass over a record that did not change costs a handful of
+   * service lookups and feature option reads, and writes nothing.
    *
    * The topics a subscriber can ask or command follow the services last, once every control this pass could move stands where the pass left it.
    *
@@ -580,40 +356,25 @@ export class AccessHub extends AccessDevice {
    */
   #configureServices(pass: ConfigurePass): void {
 
-    const rebound = (this.uda.device_type === "UGT") ? this.discoverDoorIds(pass) : [];
-
     this.configureTerminalInputs(pass);
-    this.configureSideDoorTerminalInputs(pass);
     this.configureLock(pass);
     this.configureLockTrigger(pass);
-    this.configureSideDoorLock(pass);
-    this.configureSideDoorLockTrigger(pass);
     this.configureDoorbell(pass);
     this.configureDoorbellTrigger(pass);
-    this.initializeDoorStates(rebound, pass);
     this.#reconcileTopicAnswers();
   }
 
   // Initialize and configure the hub or reader accessory for HomeKit.
   private configureDevice(): void {
 
-    this._hkLockState = this.hubLockState;
-    this._hkSideDoorDpsState = this.hubSideDoorDpsState;
-    this._hkSideDoorLockState = this.hubSideDoorLockState;
-
     /* Seed our door state from what the controller has established about the door we drive, before any service is configured against it. A door the controller has
      * said nothing about, or one whose entry is silent on a member, falls back to closed and secured, the safe reading before anything has been heard. This
-     * is the one place that assumption is spelled out for a single-door hub.
-     *
-     * A UA Gate seeds through initializeDoorStates instead, from each of the two doors it drives.
+     * is the one place that assumption is spelled out, for every door a hub drives, a UA Gate's included.
      */
-    if(this.uda.device_type !== "UGT") {
+    const entry = this.#doorStateEntry;
 
-      const entry = this.#doorStateEntry;
-
-      this._hkDpsState = this.toDpsState(entry?.dps ?? "close");
-      this._hkLockState = this.toLockState(entry?.lock ?? "lock");
-    }
+    this._hkDpsState = this.toDpsState(entry?.dps ?? "close");
+    this._hkLockState = this.toLockState(entry?.lock ?? "lock");
 
     /* Adopt whatever tamper reading our record arrived with, once, before any sensor is configured against it. Adoption is silent: a reading we are seeing for the
      * first time is not a transition anyone observed. This is deliberately the only place the record is consulted for a baseline - the configure blocks below read
@@ -643,18 +404,6 @@ export class AccessHub extends AccessDevice {
 
       this.log.info("The door lock relay will remain unlocked %s after unlocking in HomeKit.",
         this.lockDelayInterval === 0 ? "indefinitely" : "for " + this.lockDelayInterval.toString() + " minutes");
-    }
-
-    if(this.hints.hasSideDoor) {
-
-      if(this.lockDelayInterval === undefined) {
-
-        this.log.debug("The side door lock relay will lock five seconds after unlocking in HomeKit.");
-      } else {
-
-        this.log.info("The side door lock relay will remain unlocked %s after unlocking in HomeKit.",
-          this.lockDelayInterval === 0 ? "indefinitely" : "for " + this.lockDelayInterval.toString() + " minutes");
-      }
     }
 
     // Configure accessory information.
@@ -1184,8 +933,8 @@ export class AccessHub extends AccessDevice {
 
     /* The same statement for a sensor selection the user emptied, made at adoption alone. The settings are fixed when the plugin starts, so every later pass finds the
      * same selection adoption already stated, and repeating the line on every device update would say nothing the user has not already read. A device that offers no
-     * sensor in the settings page has nothing to state, so the model's own list is what the line is gated on...read through the same resolver the settings page and the
-     * model characteristic read, because a record from the official API carries a device type and no display model at all.
+     * sensor in the settings page has nothing to state, so the model's own list is what the line is gated on...read from the hardware type the settings page scopes
+     * options on, because a record from the official API carries a device type and no display model at all.
      *
      * The list is read last in the condition, so a device update - which always carries an initialized pass - and a user on the default selection both settle the
      * gate without walking the member table.
@@ -1344,41 +1093,10 @@ export class AccessHub extends AccessDevice {
     this.#settleSensor({ initialized, label: DPS_LABEL, reading: this._hkDpsState, service, transition });
   }
 
-  // Configure contact sensors for the side door terminal inputs on UA Gate hubs. The side door has its own dedicated DPS input separate from the main gate's DPS.
-  private configureSideDoorTerminalInputs({ initialized }: ConfigurePass): void {
-
-    /* Validate whether we should have this service enabled. The sensor exists on a UA Gate whose side door is enabled, read from the same hint the side door's lock
-     * is gated on, and whose sensor selection includes it, so a sensor the accessory carries from a run with the side door on is removed once the side door is off.
-     * The selection is read on every configure pass where the side door is enabled, exactly as every other sensor's is, and a true verdict acquires the sensor,
-     * creating it where the accessory carries none.
-     */
-    const enabled = this.hints.hasSideDoor && this.#selectedSensors().includes("SideDoorDPS");
-    const { service, transition } = this.validService({ serviceType: this.hap.Service.ContactSensor, subtype: AccessReservedNames.CONTACT_DPS_SIDE,
-      suffix: " " + SIDE_DOOR_DPS_LABEL, validate: (hasService: boolean) => {
-
-        if(!enabled && hasService) {
-
-          this.log.info("Disabling the " + SIDE_DOOR_DPS_LABEL.toLowerCase() + ".");
-        }
-
-        return enabled;
-      } });
-
-    if(!service) {
-
-      return;
-    }
-
-    // The reading is the projection the side door's delivery maintains, for the same reason the main door's is.
-    this.#settleSensor({ initialized, label: SIDE_DOOR_DPS_LABEL, reading: this._hkSideDoorDpsState, service, transition });
-  }
-
   // Configure the door for HomeKit. Supports Lock and GarageDoorOpener service types.
   private configureLock({ initialized }: ConfigurePass): void {
 
-    /* First, remove the presentation that is not selected. The lookup is exact, so it removes the main door's own service of that type and never a subtyped
-     * sibling of it...a UA Gate presenting its door as an opener carries its side door's lock beside the opener, and that lock stays where it is.
-     */
+    // First, remove the presentation that is not selected. The lookup is exact, so it removes the door's own service of that type and never a subtyped sibling of it.
     const serviceTypes = [ this.hap.Service.LockMechanism, this.hap.Service.GarageDoorOpener ];
     const selectedService = this.doorServiceType === "GarageDoorOpener" ? this.hap.Service.GarageDoorOpener : this.hap.Service.LockMechanism;
 
@@ -1414,7 +1132,7 @@ export class AccessHub extends AccessDevice {
       this.configureGarageDoorService(service);
     } else {
 
-      this.configureLockService(service, false);
+      this.configureLockService(service);
     }
 
     // Initialize the state from the reading we already hold. Putting the backing value somewhere no reading can equal is what makes the setter below run its service
@@ -1424,15 +1142,20 @@ export class AccessHub extends AccessDevice {
     this._hkLockState = -1;
     this.hkLockState = lockState;
 
+    // A vehicle gate's opener renders from the gate's position rather than from its lock, so the setter above leaves it alone, and it takes its first rendering here.
+    if((this.doorServiceType === "GarageDoorOpener") && isVehicleGate(this.uda)) {
+
+      this.#updateGarageDoorState();
+    }
+
     service.setPrimaryService(true);
   }
 
   // Configure a LockMechanism service.
-  private configureLockService(service: Service, isSideDoor: boolean): void {
+  private configureLockService(service: Service): void {
 
-    const lockStateGetter = isSideDoor ? (): CharacteristicValue => this.hkSideDoorLockState : (): CharacteristicValue => this.hkLockState;
-    const lockCommand = isSideDoor ? async (lock: boolean): Promise<boolean> => this.hubSideDoorLockCommand(lock) :
-      async (lock: boolean): Promise<boolean> => this.hubLockCommand(lock);
+    const lockStateGetter = (): CharacteristicValue => this.hkLockState;
+    const lockCommand = async (lock: boolean): Promise<boolean> => this.hubDoorLockCommand(lock);
 
     service.getCharacteristic(this.hap.Characteristic.LockCurrentState).onGet(this.answering(lockStateGetter));
     service.getCharacteristic(this.hap.Characteristic.LockTargetState).onGet(this.answering(lockStateGetter));
@@ -1505,7 +1228,7 @@ export class AccessHub extends AccessDevice {
 
     target.onSet(this.answering(async (value: CharacteristicValue) => {
 
-      const isUaGate = this.uda.device_type === "UGT";
+      const vehicleGate = isVehicleGate(this.uda);
       const shouldClose = value === this.hap.Characteristic.TargetDoorState.CLOSED;
       const duration = this.doorTransitionDuration;
       const running = this.#doorRunning;
@@ -1515,7 +1238,7 @@ export class AccessHub extends AccessDevice {
        * therefore takes no command for the position it already holds. A door stopped partway reads open as well, so an open written to it is not sent either,
        * because the pulse would as likely close it. A gate is left out: its open and close are separate commands, and a gate stopped partway needs its open.
        */
-      if(!isUaGate && this.#positionReported && (this.#doorTransition.phase === "idle") && (this.#doorStateFromEvidence().target === value)) {
+      if(!vehicleGate && this.#positionReported && (this.#doorTransition.phase === "idle") && (this.#doorStateFromEvidence().target === value)) {
 
         return;
       }
@@ -1544,24 +1267,23 @@ export class AccessHub extends AccessDevice {
       /* Halting a gate is a command of its own, and the library scopes it to the hardware that has one. A client holding no path to carry it says so at debug and
        * the machine proceeds identically: the gate stands where its travel left it either way, and there is no second verb to reach for.
        *
-       * A gate with no main door says the same and sends nothing, because the library answers a stop naming no door with whichever door its first binding names, and
-       * a role left vacant is a door we refused to guess.
+       * A gate whose door has gone says the same and sends nothing, because there is no door left for the stop to name.
        */
-      if(halting && isUaGate) {
+      if(halting && vehicleGate) {
 
-        const mainDoor = this.#gateDoor(false);
+        const doorId = this.#doorId;
 
         if(!this.hubProjection) {
 
           this.log.debug("Unable to halt the gate. This device has no door control surface.");
-        } else if(!mainDoor) {
+        } else if(!doorId) {
 
           this.log.debug("Unable to halt the gate. The controller reports no door for it.");
         } else {
 
           try {
 
-            await this.hubProjection.stop({ doorId: mainDoor });
+            await this.hubProjection.stop({ doorId });
           } catch(error) {
 
             this.log.debug("Unable to halt the gate: %s.", formatErrorMessage(error));
@@ -1576,7 +1298,7 @@ export class AccessHub extends AccessDevice {
 
       // The command this write maps to on this hardware: a gate opens on its trigger and closes on the close command, both of which the shared lock command routes,
       // and a door hub's opener pulses its relay whichever direction was asked for.
-      const accepted = await (isUaGate ? this.hubLockCommand(shouldClose) : this.hubDoorPulseCommand());
+      const accepted = await (vehicleGate ? this.hubDoorLockCommand(shouldClose) : this.hubDoorPulseCommand());
 
       // The command has come back, accepted or refused, which settles the travel this write commanded. A door with no travel time to model commanded no travel: it
       // runs no machine at all and renders from the evidence instead.
@@ -1654,8 +1376,11 @@ export class AccessHub extends AccessDevice {
           // correlate the decision's result with the getter's nullability across the function boundary.
           if(official) {
 
-            // The controller's doorbell endpoint addresses the reader that carries the call surface, not the hub the trigger switch projects from.
-            const readerId = doorbellReaderId({ devices: this.controller.client.state.snapshot().devices.values(), hubId: this.uda.unique_id });
+            /* The controller's doorbell endpoint addresses the reader that carries the call surface, not the hub the trigger switch projects from. A reader names its
+             * hub's hardware, which every door of a hub driving several shares, so such a door asks for the reader placed at its own door.
+             */
+            const readerId = doorbellReaderId({ devices: this.controller.client.state.snapshot().devices.values(),
+              ...(this.#perDoor && { doorId: this.#doorId ?? "" }), hubId: this.#hubId });
 
             if(readerId === null) {
 
@@ -1726,81 +1451,7 @@ export class AccessHub extends AccessDevice {
     service.getCharacteristic(this.hap.Characteristic.On).onSet(this.answering(async (value: CharacteristicValue) => {
 
       // If we are on, we are in an unlocked state. If we are off, we are in a locked state.
-      if(!(await this.hubLockCommand(!value))) {
-
-        // Revert our state.
-        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, !value), CHARACTERISTIC_REVERT_DELAY_MS);
-      }
-    }));
-
-    // Initialize the switch.
-    service.updateCharacteristic(this.hap.Characteristic.On, false);
-  }
-
-  // Configure the side door for HomeKit (UA Gate only) - always uses Lock service. A repeat pass finds the lock dressed and leaves it, so the reading it stands at
-  // is whatever the rails last put there.
-  private configureSideDoorLock({ initialized }: ConfigurePass): void {
-
-    if(this.uda.device_type === "UGT") {
-
-      this.announceFeature({ kindLabel: "Side door locks", label: "Side door lock", option: "Hub.SideDoor" });
-    }
-
-    // Validate whether we should have this service enabled.
-    const { service, transition } = this.validService({ serviceType: this.hap.Service.LockMechanism, subtype: AccessReservedNames.LOCK_DOOR_SIDE,
-      suffix: " Side Door", validate: this.hints.hasSideDoor });
-
-    if(!service) {
-
-      return;
-    }
-
-    if(initialized && (transition !== "attached")) {
-
-      return;
-    }
-
-    // Configure the lock service.
-    this.configureLockService(service, true);
-
-    // Initialize the lock from the relay reading. The backing value is first put where no reading can equal it, so the setter below writes the service even when the
-    // state is the one we were already in.
-    this._hkSideDoorLockState = -1;
-    this.hkSideDoorLockState = this.hubSideDoorLockState;
-  }
-
-  /* Configure a switch to automate side door lock and unlock events in HomeKit beyond what HomeKit might allow for a lock service that gets treated as a secure
-   * service. A repeat pass finds the switch dressed and leaves it, for the reason the main door's trigger gives.
-   */
-  private configureSideDoorLockTrigger({ initialized }: ConfigurePass): void {
-
-    if(this.hints.hasSideDoor) {
-
-      this.announceFeature({ kindLabel: "Side door lock automation triggers", label: "Side door lock automation trigger", option: "Hub.SideDoor.Lock.Trigger" });
-    }
-
-    // Validate whether we should have this service enabled.
-    const { service, transition } = this.validService({ serviceType: this.hap.Service.Switch, subtype: AccessReservedNames.SWITCH_LOCK_DOOR_SIDE_TRIGGER,
-      suffix: " Side Door Lock Trigger", validate: this.hints.hasSideDoor && this.hasFeature("Hub.SideDoor.Lock.Trigger") });
-
-    if(!service) {
-
-      return;
-    }
-
-    if(initialized && (transition !== "attached")) {
-
-      return;
-    }
-
-    // The trigger mirrors the side door's lock: on while anything but secured, off while secured.
-    service.getCharacteristic(this.hap.Characteristic.On).onGet(this.answering(() => this.hkSideDoorLockState !== this.hap.Characteristic.LockCurrentState.SECURED));
-
-    // The switch drives the side door lock through the side door lock command, and a refused command puts the switch back.
-    service.getCharacteristic(this.hap.Characteristic.On).onSet(this.answering(async (value: CharacteristicValue) => {
-
-      // If we are on, we are in an unlocked state. If we are off, we are in a locked state.
-      if(!(await this.hubSideDoorLockCommand(!value))) {
+      if(!(await this.hubDoorLockCommand(!value))) {
 
         // Revert our state.
         this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, !value), CHARACTERISTIC_REVERT_DELAY_MS);
@@ -1845,19 +1496,6 @@ export class AccessHub extends AccessDevice {
       case "rex":
 
         return this.#contactPayload(this.#terminalReading(key));
-
-      case "sidedoorDps":
-
-        if(!this.#evidencePresent(key)) {
-
-          return "unknown";
-        }
-
-        return this.#contactPayload(this._hkSideDoorDpsState);
-
-      case "sidedoorLock":
-
-        return this.#lockPayload(this.hkSideDoorLockState);
 
       case "tamper":
 
@@ -1941,8 +1579,8 @@ export class AccessHub extends AccessDevice {
   }
 
   /* Whether the evidence a held state topic's reading stands on is present, which is the one answer the payload reader and the rails that weigh a move in it read.
-   * The door's position needs the position reported at all, and a terminal input or the side door's position needs its terminal reporting wired. A lock and the
-   * tamper status read their state alone, the tamper verdict's unknown being a reading of its own, so neither has evidence to lose.
+   * The door's position needs the position reported at all, and a terminal input needs its terminal reporting wired. A lock and the tamper status read their state
+   * alone, the tamper verdict's unknown being a reading of its own, so neither has evidence to lose.
    *
    * @param key - The held state topic to answer for.
    *
@@ -1957,7 +1595,6 @@ export class AccessHub extends AccessDevice {
         return this.#positionReported;
 
       case "lock":
-      case "sidedoorLock":
       case "tamper":
 
         return true;
@@ -1967,10 +1604,6 @@ export class AccessHub extends AccessDevice {
       case "rex":
 
         return terminalInputs.some(({ terminal, topic }) => (topic === key) && (terminalInput(this.uda, terminal).wired === true));
-
-      case "sidedoorDps":
-
-        return this.#sideDoorFacts.wired === true;
     }
   }
 
@@ -2003,7 +1636,7 @@ export class AccessHub extends AccessDevice {
       case "lock":
       case "unlock": {
 
-        // The main door is presented as a lock or as a garage door opener, each without a subtype, and the configure pass keeps at most one of them standing.
+        // The door is presented as a lock or as a garage door opener, each without a subtype, and the configure pass keeps at most one of them standing.
         const presentations = [ this.hap.Service.LockMechanism, this.hap.Service.GarageDoorOpener ];
 
         return presentations.some(serviceType => findService({ accessory: this.accessory, serviceType }) !== undefined);
@@ -2014,15 +1647,6 @@ export class AccessHub extends AccessDevice {
       case "rex":
 
         return terminalInputs.some(({ member, topic }) => (topic === key) && (this.#terminalSensor(member) !== undefined));
-
-      case "sidedoorDps":
-
-        return findService({ accessory: this.accessory, serviceType: this.hap.Service.ContactSensor, subtype: AccessReservedNames.CONTACT_DPS_SIDE }) !== undefined;
-
-      case "sidedoorLock":
-      case "sidedoorUnlock":
-
-        return findService({ accessory: this.accessory, serviceType: this.hap.Service.LockMechanism, subtype: AccessReservedNames.LOCK_DOOR_SIDE }) !== undefined;
 
       case "tamper":
 
@@ -2095,48 +1719,19 @@ export class AccessHub extends AccessDevice {
 
             case "true":
 
-              void this.hubLockCommand(true);
+              void this.hubDoorLockCommand(true);
 
               break;
 
             case "false":
 
-              void this.hubLockCommand(false);
+              void this.hubDoorLockCommand(false);
 
               break;
 
             default:
 
               this.log.error("Unable to process MQTT lock setting: %s.", value);
-
-              break;
-          }
-        }, lifetime);
-      },
-      sidedoorDps: (lifetime) => this.mqttSubscribeGet(mqttTopics.sidedoorDps, () => this.#statePayload("sidedoorDps"), lifetime),
-      sidedoorLock: (lifetime): void => {
-
-        this.mqttSubscribeGet(mqttTopics.sidedoorLock, () => this.#statePayload("sidedoorLock"), lifetime);
-
-        this.mqttSubscribeSet(mqttTopics.sidedoorLock, (value: string) => {
-
-          switch(value) {
-
-            case "true":
-
-              void this.hubSideDoorLockCommand(true);
-
-              break;
-
-            case "false":
-
-              void this.hubSideDoorLockCommand(false);
-
-              break;
-
-            default:
-
-              this.log.error("Unable to process MQTT side door lock setting: %s.", value);
 
               break;
           }
@@ -2207,23 +1802,25 @@ export class AccessHub extends AccessDevice {
     return this.controller.client.doorStates.get(locationId);
   }
 
-  /* The main door's own door-state entry, or `undefined` when nothing about that door has been established. The position evidence reads it, and so does the
-   * construction seed of a hub that drives a single door.
+  /* The door's own door-state entry, or `undefined` when nothing about that door has been established. The position evidence reads it, and so does the construction
+   * seed.
    *
-   * The removal-window guard lives in the door identity read alone, because a lookup on the client's map cannot throw: once the enumeration has answered there is
-   * nothing left here for a departing device to raise, and a hub inside that window enumerates no doors at all. Hardware that drives no door - a reader alongside
-   * a hub - enumerates none either and answers undefined for the same reason.
+   * The removal-window guard lives in the door identity read alone, because a lookup on the client's map cannot throw: once the identity has answered there is
+   * nothing left here for a departing device to raise, and a hub inside that window names no door at all. Hardware that drives no door - a reader alongside a hub -
+   * names none either and answers undefined for the same reason.
    */
   get #doorStateEntry(): AccessDoorStateEntry | undefined {
 
-    const mainDoor = this.#drivenDoors.find(door => !door.isSideDoor);
+    const doorId = this.#doorId;
 
-    return mainDoor ? this.#doorEntry(mainDoor.locationId) : undefined;
+    return doorId ? this.#doorEntry(doorId) : undefined;
   }
 
   /* The identity of the door this hub drives, read through a removal-window guard because the library's handle raises a ReferenceError once the device has left
-   * controller state, which is the ordinary shape of a removal rather than a fault. This is the one place that guard lives, because a lookup on the client's
-   * door-state map cannot throw once an identity has been resolved to read it under.
+   * controller state or no longer drives exactly one door, which is the ordinary shape of a removal rather than a fault. This is the one statement of which door a
+   * hub is answerable for - the door-state refresh, the ownership checks, the gate's commands and the construction seed all take their door from here - and the
+   * one place that guard lives, because a lookup on the client's door-state map cannot throw once an identity has been resolved to read it under. A hub inside its
+   * removal grace names no door rather than throwing, which matters because every hub on a controller sees every delivery.
    */
   get #doorId(): string | undefined {
 
@@ -2241,72 +1838,74 @@ export class AccessHub extends AccessDevice {
     }
   }
 
-  /* Every door this hub drives, each under the identity the client's door-state map keys its reading by. This is the one statement of which doors a hub is
-   * answerable for: the door-state refresh, the ownership check, and the construction seed all take their doors from here.
-   *
-   * A UA Gate answers with the doors discovery last resolved for it, because the library derives no per-door facts for hardware whose doors it cannot tell apart.
-   * Every other hub answers from the library's own published door resolution. A hub inside its removal grace enumerates nothing at all rather than throwing, which
-   * matters because every hub on a controller sees every delivery. The guarded identity read above makes that true of every other hub and the live record read makes it
-   * true of a gate, whose doors stay held behind that read so a record that returns keeps its roles.
+  /* The hardware this hub's events name it by: the hub's own identity, which a reader's connection, a ring and a doorbell outcome all carry. A door of a hub driving
+   * several shares it with its sibling doors while its own record is its port's, and a reader carries no hub view, so its own record is its hardware.
    */
-  get #drivenDoors(): readonly DrivenDoor[] {
+  get #hubId(): string {
 
-    if(this.uda.device_type === "UGT") {
+    return this.hubProjection?.hubId ?? this.uda.unique_id;
+  }
 
-      return this.projection.peek() ? this.#gateDoors : [];
+  // Whether this accessory is one door of a hub driving several, which is what makes a delivery naming the hub's hardware ask which of its doors it is about.
+  get #perDoor(): boolean {
+
+    return this.#hubId !== this.uda.unique_id;
+  }
+
+  /* Whether a location is the door this hub drives.
+   *
+   * A hub inside its removal grace answers no rather than throwing, which matters because every hub on a controller sees every delivery and one hub's throw would
+   * otherwise cost its siblings theirs.
+   */
+  #ownsDoor(locationId: string): boolean {
+
+    return this.#doorId === locationId;
+  }
+
+  /* Whether a ring naming this hub's hardware is this door's. Every ring is on a hub driving one door, while one door of a hub driving several takes only the ring
+   * for its own door: the door the ring names where it names one, and otherwise the door the ringing reader is placed at.
+   *
+   * @param ring - The ring's door, where it names one, and the reader that rang.
+   *
+   * @returns Whether the ring is this door's.
+   */
+  #ringsThisDoor(ring: { device_id: string; door_id?: string }): boolean {
+
+    if(!this.#perDoor) {
+
+      return true;
     }
 
-    const doorId = this.#doorId;
+    const doorId = ring.door_id ?? this.controller.client.state.snapshot().devices.get(ring.device_id)?.location_id;
 
-    return doorId ? [{ isSideDoor: false, locationId: doorId }] : [];
+    return (doorId !== undefined) && this.#ownsDoor(doorId);
   }
 
-  // How a path that addresses one of a gate's doors by the role it holds reaches the same enumeration the door-state delivery reads.
-  #gateDoor(isSideDoor: boolean): string | undefined {
-
-    return this.#drivenDoors.find(door => door.isSideDoor === isSideDoor)?.locationId;
-  }
-
-  /* Which of this hub's doors a location identifies, or null when it identifies none of them.
-   *
-   * A hub inside its removal grace answers null rather than throwing, which matters because every hub on a controller sees every delivery and one hub's throw
-   * would otherwise cost its siblings theirs.
-   */
-  #ownedDoor(locationId: string): Nullable<"main" | "side"> {
-
-    const door = this.#drivenDoors.find(driven => driven.locationId === locationId);
-
-    if(!door) {
-
-      return null;
-    }
-
-    return door.isSideDoor ? "side" : "main";
-  }
-
-  /* Which of this hub's doors a remote unlock names, or null when it names none of them.
+  /* Whether a remote unlock is about the door this hub drives.
    *
    * The controller reports this notification in two identity spaces: hub-class hardware names the device that performed the unlock, confirmed against captures, and a
-   * gate is reported to name the door, which no capture settles (unifi-access, src/protocol/events.ts). So the read tolerates both - the performing device is this
-   * hub's main door, and anything else is either a door this hub drives or nothing of this hub's at all. A packet naming this hub's own identity answers main ahead of
-   * the ownership read, which answers null for every door identity while this hub is inside its removal grace, because it drives no doors then.
+   * gate is reported to name the door, which no capture settles (unifi-access, src/protocol/events.ts). So the read tolerates both. A packet naming this hub's
+   * hardware is this hub's door ahead of the ownership read, except on one door of a hub driving several, where that hardware is every sibling door's too and the
+   * packet says nothing about which of them was unlocked, so it is applied to none. Anything else is this hub's door or nothing of this hub's at all, and the
+   * ownership read answers no for every door identity while this hub is inside its removal grace, because it drives no door then.
    *
    * @param packet - The remote unlock as the controller reported it.
    *
-   * @returns Which of this hub's doors the unlock names, or null.
+   * @returns Whether the unlock is about this hub's door.
    */
-  #remoteUnlockDoor(packet: AccessEventPacket): Nullable<"main" | "side"> {
+  #remoteUnlockOwned(packet: AccessEventPacket): boolean {
 
-    if(packet.event_object_id === this.uda.unique_id) {
+    if(packet.event_object_id === this.#hubId) {
 
-      return "main";
+      return !this.#perDoor;
     }
 
-    return this.#ownedDoor(packet.event_object_id);
+    return this.#ownsDoor(packet.event_object_id);
   }
 
-  /* Whether this hub has positive evidence of a wired door position sensor - the one predicate every consumer of that question reads. The family-by-family answer
-   * is the policy module's shared eligibility statement; this getter binds it to the live record and the guarded door-state read.
+  /* Whether this hub has positive evidence of a wired door position sensor - the one predicate every consumer of that question reads. The door-by-door answer is the
+   * policy module's shared eligibility statement, which answers yes for a UA Gate's vehicle gate wherever it stands; this getter binds it to the live record and the
+   * guarded door-state read.
    *
    * The Ultra's answer is eligibility - what the input is configured for - and never position. The position it reports is the stream's, so a window between a
    * just-flipped mode and the next door-state report closes on that report, with the sensor's conservative keep bridging it.
@@ -2316,19 +1915,18 @@ export class AccessHub extends AccessDevice {
     return dpsSensorEligible({ device: this.uda, entry: this.#doorStateEntry });
   }
 
-  /* Whether the main door's position is reported at all. A UA Gate's is, from the location rail: that hardware drives two doors, and the library derives no
-   * topology facts for a device it cannot tell the doors of apart, so there is no sensor evidence to read, and the door-state delivery, which reads the gate's doors
-   * as discovery resolved them, owns the state behind it. Every other family's is wherever the evidence above says a sensor is wired.
+  /* Whether the door's position is reported at all, which is wherever the evidence above says a sensor is wired, and always for a UA Gate's vehicle gate, whose
+   * opener renders from the position the location rail reports.
    *
    * The sensor's eligibility, the opener's rendering, the position topic's payload, and whether a garage door opener stands in for that topic's control all read
    * this one answer, so none of them can disagree about whether the door's position is known.
    */
   get #positionReported(): boolean {
 
-    return (this.uda.device_type === "UGT") || this.dpsEvidence;
+    return this.dpsEvidence;
   }
 
-  /* Whether the main door's position reading puts it anywhere but closed. A door whose position is not reported answers no, because the lock relay it renders from
+  /* Whether the door's position reading puts it anywhere but closed. A door whose position is not reported answers no, because the lock relay it renders from
    * otherwise says nothing about where the door is: a relock is the relay settling, not the door coming back. This is what marks an opening, and a halt that
    * interrupted one, as having seen the door open.
    */
@@ -2340,8 +1938,8 @@ export class AccessHub extends AccessDevice {
   /* Project this hub's live door state into HomeKit. The controller's door-state loop calls this once from what it finds on arrival, and again on every change the
    * client's model records.
    *
-   * Every door the hub drives is read from the client's map under its own identity, which is how a UA Gate's two doors arrive through the same delivery as every
-   * other hub's one, applied to the doors that discovery resolved for it rather than through a second resolution of their own.
+   * The door the hub drives is read from the client's map under its own identity, which is how every door of a hub driving several arrives through the same
+   * delivery as a single-door hub's one.
    *
    * The entries we read update live from the notification stream: the wiring keys behind them are live circuit detection, and the stream reports a wiring
    * transition as it happens. A topology refresh only ever seeds a door that has never reported, while an official read merges its facts over a held entry member
@@ -2349,92 +1947,56 @@ export class AccessHub extends AccessDevice {
    */
   public refreshDoorState(): void {
 
-    for(const door of this.#drivenDoors) {
+    const entry = this.#doorStateEntry;
 
-      const entry = this.#doorEntry(door.locationId);
+    // Nothing established is nothing to project.
+    if(entry) {
 
-      // Nothing established is nothing to project.
-      if(!entry) {
+      // Re-gate the sensor before applying state, so a change in wiring evidence reaches HomeKit on this rail too rather than waiting on a device update.
+      this.configureDpsSensor({ initialized: true });
 
-        continue;
-      }
+      // The re-gate can move the position topic's control, and so can the evidence it read, so the topics a subscriber can ask follow it on this rail too.
+      this.#reconcileTopicAnswers();
 
-      /* Re-gate the sensor before applying state, so a change in wiring evidence reaches HomeKit on this rail too rather than waiting on a device update. The
-       * evidence that gates it is the main door's, which is the door the re-gate belongs to.
-       */
-      if(!door.isSideDoor) {
-
-        this.configureDpsSensor({ initialized: true });
-
-        // The re-gate can move the position topic's control, and so can the evidence it read, so the topics a subscriber can ask follow it on this rail too.
-        this.#reconcileTopicAnswers();
-      }
-
-      this.applyDoorState(entry, door.isSideDoor);
+      this.applyDoorState(entry);
     }
 
-    // The main door's entry carries its position evidence as well as its reading, so evidence that moved while the reading stayed put is stated once every door's
-    // readings have landed.
+    // The entry carries the door's position evidence as well as its reading, so evidence that moved while the reading stayed put is stated once the readings have
+    // landed.
     this.#publishMovedEvidence(["dps"]);
-  }
-
-  /* The registry key a door's pending auto-relock is tracked under. One door, one relock intent: a HomeKit unlock and a remote unlock arrive under the same key, so
-   * the newest relock replaces whatever was pending rather than stacking beside it. The formula lives here alone so that an opening window and the close that ends
-   * it can never name different timers, and so a typo collapsing the pair into a single key cannot let a side door's unlock cancel the main door's pending relock.
-   */
-  #relockTimerKey(isSideDoor: boolean): string {
-
-    return isSideDoor ? "relock-side" : "relock-main";
-  }
-
-  /* How any door this hub drives announces itself - the main door of any hub, or a UA Gate's side door: the name its own lines render it under, and the catalog key
-   * of its lock topic. The shared #announceLockState voice reads the pair from here, so the name a user hears and the topic a subscriber reads can never disagree
-   * about which door they are describing.
-   *
-   * @param isSideDoor - Whether the side door of a UA Gate is the door being announced.
-   *
-   * @returns The door's rendered name and its lock topic's catalog key.
-   */
-  #doorAnnounceIdentity(isSideDoor: boolean): { doorName: string; topic: "lock" | "sidedoorLock" } {
-
-    const doorName = this.#doorCommandName(isSideDoor);
-
-    return { doorName: doorName.charAt(0).toUpperCase() + doorName.slice(1), topic: isSideDoor ? "sidedoorLock" : "lock" };
   }
 
   /* The one voice a door's lock state is announced in: the topic a subscriber reads, and the line a user reads where they asked for it, both under the door's own
    * name. Every writer of that state speaks here once the state has moved, so whichever side observed a transition - the controller reporting it, a window of ours
    * opening or ending, or a remote unlock arriving - a user reads one vocabulary and a subscriber one topic, whose payload is read from the state just written.
    *
-   * @param isSideDoor - Whether the side door of a UA Gate is the door being announced.
    * @param locked - Whether the door is being announced as locked.
    */
-  #announceLockState(isSideDoor: boolean, locked: boolean): void {
+  #announceLockState(locked: boolean): void {
 
-    const { doorName, topic } = this.#doorAnnounceIdentity(isSideDoor);
+    const doorName = this.#doorCommandName();
 
-    this.#publishTopic({ key: topic });
+    this.#publishTopic({ key: "lock" });
 
     if(this.hints.logEvents.has("Lock")) {
 
-      this.log.info("%s %s.", doorName, locked ? "locked" : "unlocked");
+      this.log.info("%s %s.", doorName.charAt(0).toUpperCase() + doorName.slice(1), locked ? "locked" : "unlocked");
     }
   }
 
-  /* Settle a door on a reported lock state and announce the move, answering whether the door moved at all.
+  /* Settle the door on a reported lock state and announce the move, answering whether the door moved at all.
    *
    * A reported state moves the door only when it differs from what the door already reads, which is what lets the remote-unlock event and the door-state
    * delivery report the same transition and have it announced once: whichever reaches here first settles the door and speaks, and the one behind it finds the
    * door settled and stays silent. A report of a door locked retires that door's pending relock as well.
    *
-   * @param isSideDoor - Whether the side door of a UA Gate is the door being settled.
    * @param lockState - The lock state the door has been reported in.
    *
    * @returns Whether the door moved.
    */
-  #applyLockState(isSideDoor: boolean, lockState: CharacteristicValue): boolean {
+  #applyLockState(lockState: CharacteristicValue): boolean {
 
-    if(lockState === (isSideDoor ? this.hkSideDoorLockState : this.hkLockState)) {
+    if(lockState === this.hkLockState) {
 
       return false;
     }
@@ -2444,18 +2006,11 @@ export class AccessHub extends AccessDevice {
      */
     if(this.isLocked(lockState)) {
 
-      this.timers.clear(this.#relockTimerKey(isSideDoor));
+      this.timers.clear(RELOCK_TIMER_KEY);
     }
 
-    if(isSideDoor) {
-
-      this.hkSideDoorLockState = lockState;
-    } else {
-
-      this.hkLockState = lockState;
-    }
-
-    this.#announceLockState(isSideDoor, this.isLocked(lockState));
+    this.hkLockState = lockState;
+    this.#announceLockState(this.isLocked(lockState));
 
     return true;
   }
@@ -2469,22 +2024,12 @@ export class AccessHub extends AccessDevice {
    * its window stands extends that window rather than being swallowed by the state it is already in.
    *
    * The announcement goes through the shared helper, so a window of ours speaks about the door in the same voice the controller's own reports are spoken in.
-   *
-   * @param isSideDoor - Whether the side door of a UA Gate is the door unlocked.
    */
-  #openGateLockWindow(isSideDoor: boolean): void {
+  #openGateLockWindow(): void {
 
-    if(isSideDoor) {
-
-      this.hkSideDoorLockState = this.hap.Characteristic.LockCurrentState.UNSECURED;
-    } else {
-
-      this.hkLockState = this.hap.Characteristic.LockCurrentState.UNSECURED;
-    }
-
-    this.#announceLockState(isSideDoor, false);
-
-    this.timers.setTimeout(this.#relockTimerKey(isSideDoor), () => this.#closeGateLockWindow(isSideDoor), AUTO_LOCK_DELAY_MS);
+    this.hkLockState = this.hap.Characteristic.LockCurrentState.UNSECURED;
+    this.#announceLockState(false);
+    this.timers.setTimeout(RELOCK_TIMER_KEY, () => this.#closeGateLockWindow(), AUTO_LOCK_DELAY_MS);
   }
 
   /* End a gate door's unlock window: retire the relock, and settle and announce the door when a window was genuinely standing open.
@@ -2497,39 +2042,28 @@ export class AccessHub extends AccessDevice {
    * "not secured" test would announce on that sentinel. Nothing is awaited between the read and the writes, so no other arrival can settle the door in between.
    *
    * The announcement goes through the shared helper, so a window of ours speaks about the door in the same voice the controller's own reports are spoken in.
-   *
-   * @param isSideDoor - Whether the side door of a UA Gate is the door whose window is ending.
    */
-  #closeGateLockWindow(isSideDoor: boolean): void {
+  #closeGateLockWindow(): void {
 
-    this.timers.clear(this.#relockTimerKey(isSideDoor));
+    this.timers.clear(RELOCK_TIMER_KEY);
 
-    if((isSideDoor ? this.hkSideDoorLockState : this.hkLockState) !== this.hap.Characteristic.LockCurrentState.UNSECURED) {
+    if(this.hkLockState !== this.hap.Characteristic.LockCurrentState.UNSECURED) {
 
       return;
     }
 
-    if(isSideDoor) {
-
-      this.hkSideDoorLockState = this.hap.Characteristic.LockCurrentState.SECURED;
-    } else {
-
-      this.hkLockState = this.hap.Characteristic.LockCurrentState.SECURED;
-    }
-
-    this.#announceLockState(isSideDoor, true);
+    this.hkLockState = this.hap.Characteristic.LockCurrentState.SECURED;
+    this.#announceLockState(true);
   }
 
-  /* The name a door goes by mid-sentence in the lines its commands and its window helpers write. It stands on its own rather than inside the shared preamble below
-   * because the announce identity reads it too, so the name a user hears in a refusal and in a window's lines can never disagree.
-   *
-   * @param isSideDoor - Whether the side door of a UA Gate is the target.
+  /* The name a door goes by mid-sentence in the lines its commands, its window helpers and its lock announcements write: a UA Gate's vehicle gate is the gate, and
+   * every other door, the gate's pedestrian door among them, is the door.
    *
    * @returns The door's name.
    */
-  #doorCommandName(isSideDoor: boolean): string {
+  #doorCommandName(): string {
 
-    return isSideDoor ? "side door" : ((this.uda.device_type === "UGT") ? "gate" : "door");
+    return isVehicleGate(this.uda) ? "gate" : "door";
   }
 
   /* The one shape a door command's refusal takes: the verb, the door as the user hears it, and the reason the command cannot be carried. Every refusal the
@@ -2547,14 +2081,13 @@ export class AccessHub extends AccessDevice {
    * surface travels in the answer rather than being re-checked by each caller, because TypeScript cannot carry a narrowing of the optional handle across a function
    * boundary...holding it in the target is what makes it non-optional where the command dispatches.
    *
-   * @param options - The verb a refusal names, and whether the side door of a UA Gate is the target.
+   * @param action - The verb a refusal names.
    *
    * @returns The resolved door, or `null` when the command was refused and the caller has nothing left to do.
    */
-  #resolveDoorCommand(options: { action: string; isSideDoor: boolean }): DoorCommandTarget | null {
+  #resolveDoorCommand(action: string): DoorCommandTarget | null {
 
-    const { action, isSideDoor } = options;
-    const doorName = this.#doorCommandName(isSideDoor);
+    const doorName = this.#doorCommandName();
 
     /* The commands are only reachable through the hub view of this device. An absent one cannot happen through the adoption path, which resolves the hub view first
      * and falls back to the plain device view only for hardware carrying no hub capability - the same capability this class's lock service is gated on - but the
@@ -2570,25 +2103,23 @@ export class AccessHub extends AccessDevice {
     return { action, doorName, hub: this.hubProjection };
   }
 
-  /* The preamble a UA Gate's commands take: the shared one above with the door's own identity added to it.
+  /* The preamble a UA Gate door's commands take: the shared one above with the door's own identity added to it, so every gate command names the door it is for and
+   * a door that has gone refuses rather than leaving the library to resolve one.
    *
-   * The door is always named explicitly. A gate drives two doors and the handle's own resolution answers with whichever port binding the controller happened to
-   * deliver first, so a command leaving the door unnamed would address whichever door that ordering put in front.
-   *
-   * @param options - The verb a refusal names, and whether the side door is the target.
+   * @param action - The verb a refusal names.
    *
    * @returns The resolved door carrying its identity, or `null` when the command was refused.
    */
-  #resolveGateDoor(options: { action: string; isSideDoor: boolean }): GateDoorTarget | null {
+  #resolveGateDoor(action: string): GateDoorTarget | null {
 
-    const target = this.#resolveDoorCommand(options);
+    const target = this.#resolveDoorCommand(action);
 
     if(!target) {
 
       return null;
     }
 
-    const doorId = this.#gateDoor(options.isSideDoor);
+    const doorId = this.#doorId;
 
     if(!doorId) {
 
@@ -2656,18 +2187,16 @@ export class AccessHub extends AccessDevice {
   }
 
   /* Close a UA Gate's door through the library's own close command, the verb that hardware answers for the closing direction. The unlock this hub's opening
-   * direction sends opens a two-button gate whichever direction it was asked for, so every surface that asks a gate to lock arrives here instead.
+   * direction sends opens a two-button gate whichever direction it was asked for, so every surface that asks a gate door to lock arrives here instead.
    *
    * The controller reports nothing back over the event stream for a command of ours, so an accepted close hands the door to #closeGateLockWindow rather than
    * waiting on an event that never arrives: without that, the write that asked for the close would push the door's stale unlocked state straight back at HomeKit.
    *
-   * @param isSideDoor - Whether the side door is the door to close.
-   *
    * @returns `true` when the controller accepted the close.
    */
-  private async hubDoorCloseCommand(isSideDoor = false): Promise<boolean> {
+  private async hubDoorCloseCommand(): Promise<boolean> {
 
-    const target = this.#resolveGateDoor({ action: "close", isSideDoor });
+    const target = this.#resolveGateDoor("close");
 
     if(!target) {
 
@@ -2687,7 +2216,7 @@ export class AccessHub extends AccessDevice {
       return true;
     }
 
-    this.#closeGateLockWindow(isSideDoor);
+    this.#closeGateLockWindow();
 
     return true;
   }
@@ -2703,7 +2232,7 @@ export class AccessHub extends AccessDevice {
    */
   private async hubDoorPulseCommand(): Promise<boolean> {
 
-    const target = this.#resolveDoorCommand({ action: "operate", isSideDoor: false });
+    const target = this.#resolveDoorCommand("operate");
 
     if(!target) {
 
@@ -2713,31 +2242,31 @@ export class AccessHub extends AccessDevice {
     return this.#dispatchDoorCommand(target, hub => this.#dispatchUnlock(hub));
   }
 
-  /* Lock or unlock a hub's door: the one command every surface asking for either direction arrives at, whatever hardware stands behind it.
+  /* Lock or unlock a hub's door: the one command every surface asking for either direction arrives at - the lock accessory, the automation trigger, the MQTT lock
+   * topic and a vehicle gate's opener - whatever hardware stands behind it.
    *
    * @param isLocking - Whether the door is being locked rather than unlocked.
-   * @param isSideDoor - Whether the side door of a UA Gate is the target.
    *
    * @returns `true` when the controller accepted the command.
    */
-  private async hubDoorLockCommand(isLocking: boolean, isSideDoor = false): Promise<boolean> {
+  private async hubDoorLockCommand(isLocking: boolean): Promise<boolean> {
 
-    /* A UA Gate answers the locking direction with a close. Routing it here rather than at each surface that asks for it means the lock accessory, the automation
-     * triggers, the MQTT topics, and the garage door opener all reach that verb through the one path they already share.
+    /* Either door of a UA Gate answers the locking direction with a close. Routing it here rather than at each surface that asks for it means the lock accessory,
+     * the automation trigger, the MQTT topic, and the garage door opener all reach that verb through the one path they already share.
      */
     if(isLocking && (this.uda.device_type === "UGT")) {
 
-      return this.hubDoorCloseCommand(isSideDoor);
+      return this.hubDoorCloseCommand();
     }
 
     const action = isLocking ? "lock" : "unlock";
 
-    /* A UA Gate is opened through the library's own unlock, which chooses the rail the client's identity can carry it on and absorbs the wire shape on our behalf.
-     * Only the unlock direction reaches here, the close command above having taken the other one.
+    /* Either door of a UA Gate is opened through the library's own unlock, which chooses the rail the client's identity can carry it on and absorbs the wire shape
+     * on our behalf. Only the unlock direction reaches here, the close command above having taken the other one.
      */
     if(this.uda.device_type === "UGT") {
 
-      const target = this.#resolveGateDoor({ action, isSideDoor });
+      const target = this.#resolveGateDoor(action);
 
       if(!target) {
 
@@ -2756,21 +2285,21 @@ export class AccessHub extends AccessDevice {
         return true;
       }
 
-      this.#openGateLockWindow(isSideDoor);
+      this.#openGateLockWindow();
 
       return true;
     }
 
     // For hub types other than UA Gate, this is the lock-rule path every lock surface shares: a plain momentary unlock on the default settings, and a lock rule
     // otherwise. A garage door opener on this hardware is the momentary pulse instead.
-    const target = this.#resolveDoorCommand({ action, isSideDoor });
+    const target = this.#resolveDoorCommand(action);
 
     if(!target) {
 
       return false;
     }
 
-    // What this command should carry. Only a door hub consults it: a UA Gate is unlocked outright and relocked on a timer of our own, and it has already returned.
+    // What this command should carry. Only a door hub consults it: a UA Gate door is unlocked outright and relocked on a timer of our own, and it has already returned.
     const decision = lockCommandRule({ delayInterval: this.lockDelayInterval, isLocking });
 
     /* A relock is only ours to make where the relay carries a rule to reset, so a door on the default settings is told so rather than left to wonder. A garage door
@@ -2787,20 +2316,6 @@ export class AccessHub extends AccessDevice {
 
     // Execute the action the policy decided on: an unconfigured delay issues the plain momentary unlock, and every other decision goes as a lock rule.
     return this.#dispatchDoorCommand(target, hub => (decision.kind === "unlock") ? this.#dispatchUnlock(hub) : hub.setLockRule(decision.rule));
-  }
-
-  // A name-symmetric counterpart to hubSideDoorLockCommand, so configureLockService's ternary and this file's other call sites can select the main door's
-  // lock command by name rather than by an inline side-door check.
-  private async hubLockCommand(isLocking: boolean): Promise<boolean> {
-
-    return this.hubDoorLockCommand(isLocking);
-  }
-
-  // The side door's counterpart to hubLockCommand, so configureLockService's ternary and the side door's MQTT and trigger handlers select the side door's command
-  // by name.
-  private async hubSideDoorLockCommand(isLocking: boolean): Promise<boolean> {
-
-    return this.hubDoorLockCommand(isLocking, true);
   }
 
   // Return the current HomeKit DPS state that we are tracking for this hub. We read from the contact sensor service if it exists, otherwise we fall back to the
@@ -2842,14 +2357,14 @@ export class AccessHub extends AccessDevice {
     // Update the lock state.
     this._hkLockState = value;
 
-    // For Lock service type, update the service. For GarageDoorOpener on non-UA Gate hubs, also update the service, since an opener with no wired position sensor
-    // derives its state from the lock relay. For UA Gate with GarageDoorOpener, DPS events handle updates since it's a motorized gate with physical positions.
-    if((this.doorServiceType === "Lock") || (this.uda.device_type !== "UGT")) {
+    // For Lock service type, update the service. For a GarageDoorOpener on any door but a vehicle gate, also update the service, since an opener with no wired
+    // position sensor derives its state from the lock relay. A vehicle gate's opener renders from the gate's position, so its position deliveries update it.
+    if((this.doorServiceType === "Lock") || !isVehicleGate(this.uda)) {
 
-      this.updateDoorServiceState(false);
+      this.updateDoorServiceState();
     } else {
 
-      // UA Gate with GarageDoorOpener: only update the lock trigger switch if enabled.
+      // A vehicle gate's opener: only update the lock trigger switch if enabled.
       this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On,
         value !== this.hap.Characteristic.LockCurrentState.SECURED);
     }
@@ -2870,14 +2385,14 @@ export class AccessHub extends AccessDevice {
       return configured * 1000;
     }
 
-    return (this.uda.device_type === "UGT") ? GATE_TRANSITION_DURATION_MS : 0;
+    return isVehicleGate(this.uda) ? GATE_TRANSITION_DURATION_MS : 0;
   }
 
-  /* Where the main door stands, as the pair of characteristics that describe it: the position HomeKit is shown and the target that agrees with it. Deriving both
+  /* Where the door stands, as the pair of characteristics that describe it: the position HomeKit is shown and the target that agrees with it. Deriving both
    * from a single read is what keeps them from disagreeing, which two independent derivations eventually would.
    *
-   * A UA Gate reads its position from the location rail, which is where that hardware reports it. Every other family reads the door position sensor wherever the
-   * evidence says one is wired, and the lock relay otherwise, which is all a door with no sensor has to say about where it is.
+   * A UA Gate's vehicle gate reads its position from the location rail, which is where that hardware reports it. Every other door reads the door position sensor
+   * wherever the evidence says one is wired, and the lock relay otherwise, which is all a door with no sensor has to say about where it is.
    *
    * @returns The door state to show, and the target that matches it.
    */
@@ -2938,7 +2453,7 @@ export class AccessHub extends AccessDevice {
    */
   #resumedDoorDirection(running: DoorRunning, shouldClose: boolean): "opening" | "closing" {
 
-    if((running.phase === "stopped") && (this.uda.device_type !== "UGT")) {
+    if((running.phase === "stopped") && !isVehicleGate(this.uda)) {
 
       return (running.lastDirection === "closing") ? "opening" : "closing";
     }
@@ -3104,22 +2619,19 @@ export class AccessHub extends AccessDevice {
   }
 
   // Update door service state based on configured service type.
-  private updateDoorServiceState(isSideDoor: boolean): void {
+  private updateDoorServiceState(): void {
 
-    const serviceType = isSideDoor ? "Lock" : this.doorServiceType;
-    const lockState = isSideDoor ? this.hkSideDoorLockState : this.hkLockState;
-    const triggerSubtype = isSideDoor ? AccessReservedNames.SWITCH_LOCK_DOOR_SIDE_TRIGGER : AccessReservedNames.SWITCH_LOCK_TRIGGER;
+    const lockState = this.hkLockState;
 
-    if(serviceType === "GarageDoorOpener") {
+    if(this.doorServiceType === "GarageDoorOpener") {
 
       // The opener renders from the door position sensor as well as the relay, and from the travel it may be running, so it has an update of its own rather than
       // one this reading composes.
       this.#updateGarageDoorState();
     } else {
 
-      // The primary door has no subtype. The side door (UA Gate only) uses a subtype to distinguish it.
-      const service = isSideDoor ? this.accessory.getServiceById(this.hap.Service.LockMechanism, AccessReservedNames.LOCK_DOOR_SIDE) :
-        findService({ accessory: this.accessory, serviceType: this.hap.Service.LockMechanism });
+      // The door's lock carries no subtype.
+      const service = findService({ accessory: this.accessory, serviceType: this.hap.Service.LockMechanism });
 
       if(service) {
 
@@ -3130,77 +2642,8 @@ export class AccessHub extends AccessDevice {
     }
 
     // Update the lock trigger switch if enabled.
-    this.accessory.getServiceById(this.hap.Service.Switch, triggerSubtype)?.updateCharacteristic(this.hap.Characteristic.On,
+    this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER)?.updateCharacteristic(this.hap.Characteristic.On,
       lockState !== this.hap.Characteristic.LockCurrentState.SECURED);
-  }
-
-  // Return the current HomeKit side door lock state that we are tracking for this hub.
-  private get hkSideDoorLockState(): CharacteristicValue {
-
-    return this._hkSideDoorLockState;
-  }
-
-  // Set the current HomeKit side door lock state for this hub.
-  private set hkSideDoorLockState(value: CharacteristicValue) {
-
-    // If nothing is changed, we're done.
-    if(this.hkSideDoorLockState === value) {
-
-      return;
-    }
-
-    // Update the lock state.
-    this._hkSideDoorLockState = value;
-
-    // Update the lock service state.
-    this.updateDoorServiceState(true);
-  }
-
-  // The side door's position as the library reads it, which is closed wherever nothing is wired to that terminal.
-  private get hubSideDoorDpsState(): CharacteristicValue {
-
-    return this.#contactReading(this.#sideDoorFacts);
-  }
-
-  /* What a UA Gate's relay says about one of its locks. Only that hardware answers from its record here: every other family's lock reading comes from the door-state
-   * model, and answering secured for them is the same safe reading an unrecognized lock value gets.
-   *
-   * A lock's own port names its relay, and a lock whose port names none has nothing to read, so it takes that safe reading too. The polarity, off read as secured and
-   * anything else, an absent row included, as not, is an assumption no capture confirms: the gate specimens on record read off with no lock state beside them.
-   *
-   * @param isSideDoor - Whether the side door's lock is the one being read.
-   *
-   * @returns The lock's reading.
-   */
-  #relayLockState(isSideDoor: boolean): CharacteristicValue {
-
-    if(this.uda.device_type !== "UGT") {
-
-      return this.hap.Characteristic.LockCurrentState.SECURED;
-    }
-
-    const relayKey = gateDoorRelayKey({ device: this.uda, isSideDoor });
-
-    if(relayKey === undefined) {
-
-      return this.hap.Characteristic.LockCurrentState.SECURED;
-    }
-
-    const lockRelay = this.uda.configs?.find(entry => entry.key === relayKey);
-
-    return (lockRelay?.value === "off") ? this.hap.Characteristic.LockCurrentState.SECURED : this.hap.Characteristic.LockCurrentState.UNSECURED;
-  }
-
-  // Return the state of the main gate's lock relay on a UA Gate hub.
-  private get hubLockState(): CharacteristicValue {
-
-    return this.#relayLockState(false);
-  }
-
-  // Return the current state of the side door relay lock on the UA Gate hub.
-  private get hubSideDoorLockState(): CharacteristicValue {
-
-    return this.#relayLockState(true);
   }
 
   /* What a terminal input reads: closed unless the terminal is in service and its reading says open. A terminal the hardware reports nothing about and one whose
@@ -3214,13 +2657,6 @@ export class AccessHub extends AccessDevice {
 
     return ((facts.wired === true) && (facts.state === false)) ? this.hap.Characteristic.ContactSensorState.CONTACT_NOT_DETECTED :
       this.hap.Characteristic.ContactSensorState.CONTACT_DETECTED;
-  }
-
-  // The library's read of the side door's position terminal. It is the one terminal read taken outside the input table, because that sensor's existence follows the
-  // user's option rather than the wiring.
-  get #sideDoorFacts(): AccessTerminalInputFacts {
-
-    return terminalInput(this.uda, "sideDps");
   }
 
   // Utility to retrieve a contact sensor state. Its open fallback is never reached from its caller, which confirms the service exists before reading it.
@@ -3248,7 +2684,7 @@ export class AccessHub extends AccessDevice {
    * Both members are optional because the door-state entry carries only what the client's model has established about the door. An ABSENT member updates nothing
    * at all - not established is not a state, and writing a default for it would manufacture a reading the controller never made.
    */
-  private applyDoorState(doorState: { dps?: string; lock?: string }, isSideDoor: boolean): void {
+  private applyDoorState(doorState: { dps?: string; lock?: string }): void {
 
     // Whether this delivery moved anything at all, which is what the opener's own update below reads.
     let changed = false;
@@ -3256,25 +2692,17 @@ export class AccessHub extends AccessDevice {
     // Update lock state.
     if(doorState.lock !== undefined) {
 
-      const newLockState = this.toLockState(doorState.lock);
+      /* The opener renders from the position sensor and the relay together, so this delivery holds its update until the position reading below has landed as
+       * well. Rendering from a half-applied pair would announce a state the door was never in, and would settle a running travel on the stale half of it.
+       */
+      this.#doorStateApplying = true;
 
-      if(isSideDoor) {
+      try {
 
-        changed = this.#applyLockState(true, newLockState) || changed;
-      } else {
+        changed = this.#applyLockState(this.toLockState(doorState.lock)) || changed;
+      } finally {
 
-        /* The opener renders from the position sensor and the relay together, so this delivery holds its update until the position reading below has landed as
-         * well. Rendering from a half-applied pair would announce a state the door was never in, and would settle a running travel on the stale half of it.
-         */
-        this.#doorStateApplying = true;
-
-        try {
-
-          changed = this.#applyLockState(false, newLockState) || changed;
-        } finally {
-
-          this.#doorStateApplying = false;
-        }
+        this.#doorStateApplying = false;
       }
     }
 
@@ -3282,41 +2710,25 @@ export class AccessHub extends AccessDevice {
     if(doorState.dps !== undefined) {
 
       const newDpsState = this.toDpsState(doorState.dps);
-      const currentDpsState = isSideDoor ? this._hkSideDoorDpsState : this.hkDpsState;
 
-      if(newDpsState !== currentDpsState) {
+      if(newDpsState !== this.hkDpsState) {
 
         changed = true;
 
-        const contactDetected = this.isClosed(newDpsState);
+        this.hkDpsState = newDpsState;
+        this.#publishTopic({ key: "dps" });
 
-        if(isSideDoor) {
+        if((this.doorServiceType === "GarageDoorOpener") || this.hints.logEvents.has("DPS")) {
 
-          this._hkSideDoorDpsState = newDpsState;
-          this.setContactSensorState(AccessReservedNames.CONTACT_DPS_SIDE, newDpsState);
-          this.#publishTopic({ key: "sidedoorDps" });
-
-          if(this.hints.logEvents.has("DPS")) {
-
-            this.log.info("%s is %s.", sentenceCase(SIDE_DOOR_DPS_LABEL), contactDetected ? "closed" : "open");
-          }
-        } else {
-
-          this.hkDpsState = newDpsState;
-          this.#publishTopic({ key: "dps" });
-
-          if((this.doorServiceType === "GarageDoorOpener") || this.hints.logEvents.has("DPS")) {
-
-            this.log.info("%s is %s.", sentenceCase(DPS_LABEL), contactDetected ? "closed" : "open");
-          }
+          this.log.info("%s is %s.", sentenceCase(DPS_LABEL), this.isClosed(newDpsState) ? "closed" : "open");
         }
       }
     }
 
-    /* One opener update per delivery, made now that both readings have landed. The opener belongs to the main door alone, and a delivery that told us nothing new
-     * has nothing to tell it either: a travel settles on a reading that moved, on the one check its accepted command makes, or on its own expiry.
+    /* One opener update per delivery, made now that both readings have landed. A delivery that told us nothing new has nothing to tell the opener either: a travel
+     * settles on a reading that moved, on the one check its accepted command makes, or on its own expiry.
      */
-    if(changed && !isSideDoor) {
+    if(changed) {
 
       this.#updateGarageDoorState();
     }
@@ -3325,9 +2737,7 @@ export class AccessHub extends AccessDevice {
   // A remote unlock the controller reported, applied to the door the packet names.
   private handleRemoteUnlock(packet: AccessEventPacket): void {
 
-    const door = this.#remoteUnlockDoor(packet);
-
-    if(door === null) {
+    if(!this.#remoteUnlockOwned(packet)) {
 
       return;
     }
@@ -3335,7 +2745,7 @@ export class AccessHub extends AccessDevice {
     if(this.uda.device_type === "UGT") {
 
       // The same hardware window a command of ours opens, begun on the controller's side instead, so it is settled and announced through the same helper.
-      this.#openGateLockWindow(door === "side");
+      this.#openGateLockWindow();
 
       return;
     }
@@ -3344,7 +2754,7 @@ export class AccessHub extends AccessDevice {
      * is applied here as one more reported reading, and an unlock the door-state rail has already delivered finds the door settled and stays silent rather than
      * announcing the same unlock a second time.
      */
-    this.#applyLockState(false, this.hap.Characteristic.LockCurrentState.UNSECURED);
+    this.#applyLockState(this.hap.Characteristic.LockCurrentState.UNSECURED);
   }
 
   /* Handle a device update, delivered once our own record has folded.
@@ -3397,8 +2807,8 @@ export class AccessHub extends AccessDevice {
       }
     }
 
-    // The record carries the wiring every terminal input and the side door's position read, and part of the main door's position evidence, so any of them that
-    // moved while its reading stayed put is stated here, ahead of the re-gate as the readings are.
+    // The record carries the wiring every terminal input reads, and part of the door's position evidence, so any of them that moved while its reading stayed put is
+    // stated here, ahead of the re-gate as the readings are.
     this.#publishMovedEvidence(HELD_STATE_TOPICS);
 
     // Project tampering ahead of the re-gate, so a sensor the re-gate creates on this delivery is dressed once, from the verdict this delivery established.
@@ -3511,7 +2921,7 @@ export class AccessHub extends AccessDevice {
       return;
     }
 
-    if((event.payload.connected_uah_id !== this.uda.unique_id) || !this.hasCapability("door_bell")) {
+    if((event.payload.connected_uah_id !== this.#hubId) || !this.hasCapability("door_bell") || !this.#ringsThisDoor(event.payload)) {
 
       return;
     }
@@ -3562,16 +2972,14 @@ export class AccessHub extends AccessDevice {
    */
   private handleUnlockDelivery(delivery: AccessConsumedWebhookDelivery<typeof ACCESS_WEBHOOK_EVENTS.doorUnlock>): void {
 
-    const door = this.#ownedDoor(delivery.data.location.id);
-
-    if(door === null) {
+    if(!this.#ownsDoor(delivery.data.location.id)) {
 
       return;
     }
 
     const attribution = unlockAttribution(delivery);
 
-    this.#publishTopic({ key: (door === "side") ? "sidedoorUnlock" : "unlock", payload: JSON.stringify(attribution) });
+    this.#publishTopic({ key: "unlock", payload: JSON.stringify(attribution) });
 
     // The sentence is composed rather than formatted in place, because the door's name is whatever an administrator called it and has no business being read as a
     // format string.
@@ -3584,14 +2992,15 @@ export class AccessHub extends AccessDevice {
   /* Log how a doorbell call ended, from a webhook delivery.
    *
    * Ownership is the hub the ringing reader hangs off, keyed exactly as the notification socket's own ring is: the delivery names the reader that rang and that
-   * reader's record names its hub. The delivery's own host member reads empty on every capture, so the connection is the only thing that names the hub at all.
+   * reader's record names its hub. The delivery's own host member reads empty on every capture, so the connection is the only thing that names the hub at all. A
+   * door of a hub driving several shares that hub with its sibling doors, so it also takes only an outcome whose location is its own door.
    *
    * There is no MQTT topic for an outcome. A call ending is a fact about the call rather than about the door, and the doorbell topic already carries the ring and
    * its cancellation.
    */
   private handleDoorbellOutcome(delivery: AccessConsumedWebhookDelivery<typeof ACCESS_WEBHOOK_EVENTS.doorbellCompleted>): void {
 
-    if(delivery.data.device?.connected_hub_id !== this.uda.unique_id) {
+    if((delivery.data.device?.connected_hub_id !== this.#hubId) || (this.#perDoor && !this.#ownsDoor(delivery.data.location.id))) {
 
       return;
     }

@@ -33,7 +33,6 @@ I've provided MQTT support for those that are interested - I'm genuinely curious
   * Terminal input events (REL, REN, REX).
   * Tamper status events for hubs with tamper detection.
   * Unlock attribution - who unlocked a door and how. See [unlock attribution](#unlock-attribution) for additional details.
-  * Side door events for UA Gate devices.
   * Raw telemetry publishing.
 
 ### Configuration
@@ -60,7 +59,7 @@ When events are published, by default, the topics look like:
 > unifi/access/AABBCCDDEE02-PORT1/lock
 > ```
 
-In the above examples, `1234567890AB`, `ABCDEF123456`, and `AABBCCDDEE02-PORT1` are device identities - the identity `homebridge-unifi-access` shows for each of your devices in the homebridge log on startup and in its webUI. A device's identity is its serial number: the hardware MAC address without separators, in uppercase, with the port qualifier appended for a port of a UniFi Access Enterprise hub (`-PORT1` in the example above). We use MAC addresses as an easy way to guarantee unique identifiers that won't change. Additionally, you can use the UniFi Access app or webUI to lookup what the MAC addresses are of your devices, should you need to do so.
+In the above examples, `1234567890AB`, `ABCDEF123456`, and `AABBCCDDEE02-PORT1` are device identities - the identity `homebridge-unifi-access` shows for each of your devices in the homebridge log on startup and in its webUI. A device's identity is its serial number: the hardware MAC address without separators, in uppercase, with the port qualifier appended for a door of a UA Gate, UA Retrofit Hub or UniFi Access Enterprise hub, naming the port that drives that door (`-PORT1` in the example above). Each such door is a device of its own, with its own topics. We use MAC addresses as an easy way to guarantee unique identifiers that won't change. Additionally, you can use the UniFi Access app or webUI to lookup what the MAC addresses are of your devices, should you need to do so.
 
 ### <A NAME="publish"></A>Topics Published
 
@@ -81,24 +80,16 @@ The topics and messages that `homebridge-unifi-access` publishes are:
 
 #### Door and Lock Topics
 
-| Topic       | Access Device Type                                                        | Message Published
-|-------------|---------------------------------------------------------------------------|----------------------------------
-| `doorbell`  | Hub with a doorbell                                                       | `true` when ringing, `false` when the ring ends.
-| `dps`       | Access Enterprise hub ports, UA Gate, UA Hub, UA Hub Door Mini, UA Ultra  | `true` when open, `false` when closed, `unknown` if not wired. The door position sensor.
-| `lock`      | All hubs                                                                  | `true` when locked, `false` when unlocked.
-| `rel`       | UA Hub                                                                    | `true` when open, `false` when closed. The remote release sensor.
-| `ren`       | UA Hub                                                                    | `true` when open, `false` when closed. The request to enter sensor.
-| `rex`       | UA Hub, UA Hub Door Mini, UA Ultra                                        | `true` when open, `false` when closed. The request to exit sensor.
-| `tamper`    | Hub with tamper detection                                                 | `true` when tampering is detected, `false` when it is no longer detected, `unknown` when tampering alerts are turned off on the controller. The tamper status.
-| `unlock`    | All hubs                                                                  | A JSON describing who unlocked the door and how. See [Unlock Attribution](#unlock-attribution) for additional documentation. Published only when `Controller.Webhooks` is enabled.
-
-#### Side Door Topics (UA Gate Only)
-
-| Topic              | Access Device Type  | Message Published
-|--------------------|---------------------|----------------------------------
-| `sidedoor/dps`     | UA Gate             | `true` when open, `false` when closed, `unknown` if not wired. The side door (pedestrian gate) position sensor.
-| `sidedoor/lock`    | UA Gate             | `true` when locked, `false` when unlocked. The side door lock state.
-| `sidedoor/unlock`  | UA Gate             | A JSON describing who unlocked the side door and how. See [Unlock Attribution](#unlock-attribution) for additional documentation. Published only when `Controller.Webhooks` is enabled.
+| Topic       | Access Device Type                                                                                     | Message Published
+|-------------|--------------------------------------------------------------------------------------------------------|----------------------------------
+| `doorbell`  | Hub with a doorbell                                                                                    | `true` when ringing, `false` when the ring ends.
+| `dps`       | Access Enterprise hub doors, UA Gate doors, UA Hub, UA Hub Door Mini, UA Retrofit Hub doors, UA Ultra  | `true` when open, `false` when closed, `unknown` if not wired. The door position sensor.
+| `lock`      | All hubs                                                                                               | `true` when locked, `false` when unlocked.
+| `rel`       | UA Hub                                                                                                 | `true` when open, `false` when closed. The remote release sensor.
+| `ren`       | UA Hub                                                                                                 | `true` when open, `false` when closed. The request to enter sensor.
+| `rex`       | UA Hub, UA Hub Door Mini, UA Ultra                                                                     | `true` when open, `false` when closed. The request to exit sensor.
+| `tamper`    | Hub with tamper detection                                                                              | `true` when tampering is detected, `false` when it is no longer detected, `unknown` when tampering alerts are turned off on the controller. The tamper status.
+| `unlock`    | All hubs                                                                                               | A JSON describing who unlocked the door and how. See [Unlock Attribution](#unlock-attribution) for additional documentation. Published only when `Controller.Webhooks` is enabled.
 
 #### Telemetry Topics
 
@@ -110,7 +101,7 @@ The topics and messages that `homebridge-unifi-access` publishes are:
 
 The controller's `availability` topic goes out under the controller's identity rather than a device's, the same identity the `telemetry` topic describes.
 
-Messages are published to MQTT when an action occurs on an Access device that triggers the respective event, when an MQTT message is received for one of the topics `homebridge-unifi-access` subscribes to, and each time the plugin establishes a session with the broker, when the controller restates its availability and every device restates its availability and the current value of each of its state topics whose HomeKit control is present. The `doorbell`, `unlock`, `sidedoor/unlock`, and `telemetry` topics report events rather than state, so they are never restated. A device's topic is published only while the HomeKit control it reports on is present: a control the user has turned off, or one the hardware is not reporting, publishes nothing, whether at a change, at an event, or when a session begins. Its get and set topics are subscribed only while that control is present, so an absent control answers no get and takes no set. When Homebridge shuts down cleanly, `homebridge-unifi-access` states `offline` on the `availability` topic of every device and controller it manages before it ends its broker session, so the broker holds each as unavailable while the plugin is not running.
+Messages are published to MQTT when an action occurs on an Access device that triggers the respective event, when an MQTT message is received for one of the topics `homebridge-unifi-access` subscribes to, and each time the plugin establishes a session with the broker, when the controller restates its availability and every device restates its availability and the current value of each of its state topics whose HomeKit control is present. The `doorbell`, `unlock`, and `telemetry` topics report events rather than state, so they are never restated. A device's topic is published only while the HomeKit control it reports on is present: a control the user has turned off, or one the hardware is not reporting, publishes nothing, whether at a change, at an event, or when a session begins. Its get and set topics are subscribed only while that control is present, so an absent control answers no get and takes no set. When Homebridge shuts down cleanly, `homebridge-unifi-access` states `offline` on the `availability` topic of every device and controller it manages before it ends its broker session, so the broker holds each as unavailable while the plugin is not running.
 
 ### <A NAME="subscribe"></A>Topics Subscribed
 
@@ -119,20 +110,12 @@ The topics that `homebridge-unifi-access` subscribes to are:
 <!-- MQTT SUBSCRIBED:BEGIN - Auto-generated by homebridge-plugin-utils. Do not edit this region by hand. -->
 #### Door and Lock Topics
 
-| Topic           | Access Device Type                                                        | Message Expected
-|-----------------|---------------------------------------------------------------------------|----------------------------------
-| `doorbell/get`  | Hub with a doorbell                                                       | `true` will trigger a publish event of the current doorbell ring status.
-| `dps/get`       | Access Enterprise hub ports, UA Gate, UA Hub, UA Hub Door Mini, UA Ultra  | `true` will trigger a publish event of the current door position sensor state.
-| `lock/get`      | All hubs                                                                  | `true` will trigger a publish event of the current lock state.
-| `lock/set`      | All hubs                                                                  | `true` to lock, `false` to unlock. On hubs other than UA Gate, locking requires a configured lock delay interval - a door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.
-
-#### Side Door Topics (UA Gate Only)
-
-| Topic                | Access Device Type  | Message Expected
-|----------------------|---------------------|----------------------------------
-| `sidedoor/dps/get`   | UA Gate             | `true` will trigger a publish event of the current side door position sensor state.
-| `sidedoor/lock/get`  | UA Gate             | `true` will trigger a publish event of the current side door lock state.
-| `sidedoor/lock/set`  | UA Gate             | `true` to lock, `false` to unlock. This controls the side door lock relay.
+| Topic           | Access Device Type                                                                                     | Message Expected
+|-----------------|--------------------------------------------------------------------------------------------------------|----------------------------------
+| `doorbell/get`  | Hub with a doorbell                                                                                    | `true` will trigger a publish event of the current doorbell ring status.
+| `dps/get`       | Access Enterprise hub doors, UA Gate doors, UA Hub, UA Hub Door Mini, UA Retrofit Hub doors, UA Ultra  | `true` will trigger a publish event of the current door position sensor state.
+| `lock/get`      | All hubs                                                                                               | `true` will trigger a publish event of the current lock state.
+| `lock/set`      | All hubs                                                                                               | `true` to lock, `false` to unlock. On hubs other than UA Gate, locking requires a configured lock delay interval - a door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.
 
 <!-- MQTT SUBSCRIBED:END -->
 
@@ -142,9 +125,10 @@ the controller doesn't count, and messages are carried out as usual through one.
 
 ### <A NAME="unlock-attribution"></A>Unlock Attribution
 
-Most topics above carry a simple value, because most of them report a state. An unlock is different: it has an author. When the controller can tell the plugin who opened a door and how they were credentialed, that arrives over a webhook delivery rather than the realtime event socket, and the plugin republishes it to the `unlock` topic - or `sidedoor/unlock` for the side door of a UA Gate.
+Most topics above carry a simple value, because most of them report a state. An unlock is different: it has an author. When the controller can tell the plugin who opened a door and how they were credentialed, that arrives over a webhook delivery rather than the realtime event socket, and the plugin republishes it to the `unlock` topic of the door that was unlocked.
 
-These topics require `Controller.Webhooks` to be enabled, which in turn requires an API token. Refused attempts are reported here too, so `result` is what tells you whether the door actually opened.
+The `unlock` topic requires `Controller.Webhooks` to be enabled, which in turn requires an API token. Refused attempts are reported here too, so `result` is what
+tells you whether the door actually opened.
 
 `homebridge-unifi-access` will publish a JSON in the following format:
 

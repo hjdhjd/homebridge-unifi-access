@@ -11,7 +11,7 @@ import { ACCESS_STATUS_CONTEXT_ROUTE, AccessStatusFeed, narrowStatusContextReque
 import { AccessCertificateError, AccessClient, noopLog } from "unifi-access";
 import { STATUS_EVENT, STATUS_VIEW_ROUTE, consoleLog, narrowStatusViewRequest } from "homebridge-plugin-utils";
 import { accessMethodChoices, composeConnectIdentity, controllerIdentity, deviceDisplayName, deviceSerial, doorGuardChoices, hubSensorChoices, logEventChoices,
-  membershipRecords, officialDeviceModel, serialForm } from "../dist/policy.js";
+  membershipRecords, membershipVerdict, officialDeviceModel, serialForm } from "../dist/policy.js";
 import { featureOptionCategories, featureOptions } from "../dist/options.js";
 import { HomebridgePluginUiServer } from "@homebridge/plugin-ui-utils";
 import { composeMigrationPatch } from "../dist/options-retired.js";
@@ -48,18 +48,26 @@ const byName = (a, b) => {
  * The door guard picker's list, the access methods the reader supports, and the two hub pick lists are attached here too, from the users census and the record's own
  * hardware alone, because this surface names no door's guards. Each row is named as HomeKit names it once decorated, and the list is sorted by that name.
  *
+ * A hub the runtime leaves out of HomeKit is left off this list as well, read from the runtime's own membership verdict over the record the client's state holds
+ * for it: a hub Access assigns no door, and a multi-door hub, whose doors a connection reaching this surface alone cannot see.
+ *
  * There is no address on this surface, so the rendered IP row is empty for these devices. That is the honest answer: the official API does not report one.
  */
-const officialDevices = (grouped, users) => grouped.flat().filter(device => device.is_managed).map(device => {
+const officialDevices = (grouped, users, state) => grouped.flat().filter(device => {
+
+  const record = state.devices.get(device.id);
+
+  return device.is_managed && ((record === undefined) || (membershipVerdict(record, state) === "member"));
+}).map(device => {
 
   /* A record arriving without a capability list is stored carrying an empty one, which is the same accommodation the library's own reducer makes for the topology
    * path. The browser reads this array to group the sidebar and to gate options, so an absent one would throw rather than degrade.
    *
-   * The display model and the capabilities are what narrow a hub's pick lists, and the row publishes both, so they are derived once here and read three times
-   * below rather than recomputed per list.
+   * The hardware type and the capabilities are what narrow a hub's pick lists, and the row publishes the capabilities and the model the type names, so they are
+   * derived once here and read below rather than recomputed per list.
    */
   /* eslint-disable-next-line camelcase */
-  const hardware = { capabilities: [...(device.capabilities ?? [])], display_model: officialDeviceModel(device.type) };
+  const hardware = { capabilities: [...(device.capabilities ?? [])], device_type: device.type, display_model: officialDeviceModel(device.type) };
 
   return withHomeKitName({
 
@@ -73,6 +81,8 @@ const officialDevices = (grouped, users) => grouped.flat().filter(device => devi
     display_model: hardware.display_model,
     // The official listing carries no door guards, so the picker offers the whole census; a guard the ring names is always among them.
     doorGuards: doorGuardChoices({ guardIds: undefined, users }),
+    // The hardware model the page scopes options on, which this surface's display model already is.
+    hardwareModel: hardware.display_model,
     // The sensors and the logging categories this hub's model carries, as the two lists offer them.
     hubSensors: hubSensorChoices(hardware),
     /* eslint-disable-next-line camelcase */
@@ -247,7 +257,8 @@ class PluginUiServer extends HomebridgePluginUiServer {
             /* eslint-enable camelcase */
 
             // The controller is element 0 - the controller-as-device entry the feature options webUI selects on initial load.
-            return { devices: [ controllerRecord, ...officialDevices(await client.official.devices.fetchAll(), users) ], kind: "token-only", tokenRefused: false };
+            return { devices: [ controllerRecord, ...officialDevices(await client.official.devices.fetchAll(), users, client.state.snapshot()) ], kind: "token-only",
+              tokenRefused: false };
           }
 
           const host = controllerInfo.host;
@@ -274,17 +285,19 @@ class PluginUiServer extends HomebridgePluginUiServer {
           };
           /* eslint-enable camelcase */
 
-          /* The devices this plugin projects into HomeKit, listed through the same statement the runtime's own membership comes from: an Enterprise hub's ports are
-           * listed as the devices they become, and the building-hosted parent, which never becomes an accessory, is not. Each is decorated with the plugin's
-           * device identity, computed by the function the runtime keys every read on, so what the webUI writes an option entry against is what the plugin reads
-           * it back by...the browser can reach neither statement to derive one for itself. Each record also carries the door guard picker's list, the access methods
-           * the reader supports, and the two hub pick lists, joined here from the door the device serves, the users census, and the record's own hardware, because
-           * the browser can reach none of them. Each is named as HomeKit names it once decorated, and the list is sorted by that name.
+          /* The devices this plugin projects into HomeKit, listed through the same statement the runtime's own membership comes from: each door of a hub driving
+           * several is listed as the device it becomes, and a hub that never becomes an accessory of its own - one driving several doors, or one Access assigns no
+           * door - is not. Each is decorated with the plugin's device identity, computed by the function the runtime keys every read on, so what the webUI writes an
+           * option entry against is what the plugin reads it back by...the browser can reach neither statement to derive one for itself. Each record also carries
+           * the hardware model the page scopes options on, read from its hardware type because a door's display model names its port, the door guard picker's list,
+           * the access methods the reader supports, and the hub pick lists, joined here from the door the device serves, the users census, and the record's own
+           * hardware, because the browser can reach none of them. Each is named as HomeKit names it once decorated, and the list is sorted by that name.
            */
           const doors = client.state.snapshot().doors;
           const devices = [...membershipRecords(client.state.snapshot())].map(device => withHomeKitName({ ...device,
             accessMethods: accessMethodChoices(device), doorGuards: doorGuardChoices({ guardIds: doors.get(device.location_id)?.door_guard, users }),
-            hubSensors: hubSensorChoices(device), logEvents: logEventChoices(device), serialNumber: deviceSerial(device) })).sort(byName);
+            hardwareModel: officialDeviceModel(device.device_type), hubSensors: hubSensorChoices(device), logEvents: logEventChoices(device),
+            serialNumber: deviceSerial(device) })).sort(byName);
 
           // The controller is element 0 - the controller-as-device entry the feature options webUI selects on initial load.
           return { devices: [ controllerRecord, ...devices ], kind: "connected", tokenRefused: (client.capabilities.mode === "dual") && !client.capabilities.official };

@@ -198,7 +198,7 @@ describe("platform construction and the retired feature-option translation", () 
     const options = ["Disable.Hub.DPS"];
     const platform = makeHarness().make({ options, platform: "UniFi Access" });
 
-    assert.deepEqual(platform.featureOptions.valueList({ defaultWhenUnset: true, domain: SENSORS, option: "Hub.Sensors" }), [ "REL", "REN", "REX", "SideDoorDPS" ],
+    assert.deepEqual(platform.featureOptions.valueList({ defaultWhenUnset: true, domain: SENSORS, option: "Hub.Sensors" }), [ "REL", "REN", "REX" ],
       "the translated list reaches the engine without the sensor the user turned off");
     assert.deepEqual(new FeatureOptions(featureOptionCategories, featureOptions, [...options]).valueList({ defaultWhenUnset: true, domain: SENSORS,
       option: "Hub.Sensors" }), SENSORS, "the same engine built on the raw array keeps every sensor, which is what the translation is there to prevent");

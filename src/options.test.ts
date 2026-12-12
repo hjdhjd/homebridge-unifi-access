@@ -75,22 +75,20 @@ test("the doorbell family is gated on the doorbell capability", () => {
   }
 });
 
-test("the side door group is scoped to the gate that has one", () => {
+test("a UA Gate's doors are each a hub of their own, so no option addresses one door of a gate from the other", () => {
 
+  // Each door of a gate is its own accessory, carrying every hub option under its own identity, so the options that reached the second door through the first are gone.
   for(const name of [ "SideDoor", "SideDoor.Lock.Trigger" ]) {
 
-    assert.deepEqual(entryFor("Hub", name).meta, { modelKey: ["UA Gate"] }, "Hub." + name + " belongs to the UA Gate alone");
+    assert.equal((featureOptions["Hub"] ?? []).find(option => option.name === name), undefined, "Hub." + name + " is not a catalog entry");
   }
-
-  assert.equal(entryFor("Hub", "SideDoor.Lock.Trigger").group, "SideDoor",
-    "Hub.SideDoor.Lock.Trigger hangs off the side door lock, so it hides when that lock is turned off");
 });
 
 test("a capability-gated option renders its own prose suffix", () => {
 
   assert.equal(describeOptionScope(entryFor("AccessMethod", "Switches")), " <BR>*Supported on UniFi Access readers.*",
     "the capability gate is what the suffix names");
-  assert.equal(describeOptionScope(entryFor("Hub", "SideDoor")), " <BR>*Supported on UniFi Access Gate.*",
+  assert.equal(describeOptionScope({ default: true, description: "", meta: { modelKey: ["UA Gate"] }, name: "Probe" }), " <BR>*Supported on UniFi Access Gate.*",
     "an option gated on a model alone names the model instead");
   assert.equal(describeOptionScope(entryFor("Hub", "Lock.Trigger")), undefined, "an option gated on nothing at all gets no suffix");
 });
@@ -254,7 +252,7 @@ test("the hub's sensors and its logging categories are each one all-members sele
    * both readings are held: a member added to the table brings its model with it, and the published scope is asserted as the literal a reader sees.
    */
   assert.deepEqual(sensorsMeta.modelKey, hubSensorModels());
-  assert.deepEqual(sensorsMeta.modelKey, [ "UA Ultra", "UA Hub", "UA Hub Door Mini", "UA Gate" ]);
+  assert.deepEqual(sensorsMeta.modelKey, [ "UA Ultra", "UA Hub", "UA Hub Door Mini", "UA Gate", "UA Retrofit Hub 2" ]);
 
   const events = entryFor("Log", "Events");
 
@@ -288,7 +286,8 @@ test("no per-sensor or per-category boolean survives in the catalog", () => {
 test("an option scoped to several models or several flags names every one in its suffix, and repeated prose is named once", () => {
 
   assert.equal(describeOptionScope(entryFor("Hub", "Sensors")),
-    " <BR>*Supported on UniFi Access Ultra, UniFi Access Hub, UniFi Access Hub Door Mini, and UniFi Access Gate.*", "every model the option is scoped to is named");
+    " <BR>*Supported on UniFi Access Ultra, UniFi Access Hub, UniFi Access Hub Door Mini, UniFi Access Gate, and UniFi Access Retrofit Hub 2.*",
+    "every model the option is scoped to is named, the UA Retrofit Hub by its Access type alias");
 
   // Two capability flags that share one description are named once, and a capability list outranks a model list beside it.
   const probe: AccessFeatureOption = { default: true, description: "", meta: { hasCapability: [ "mobile_unlock_ver2", "support_mobile_unlock" ], modelKey: ["UA Hub"] },

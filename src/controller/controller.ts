@@ -5,18 +5,18 @@
 import { ACCESS_WEBHOOK_EVENT_LIST, ACCESS_WEBHOOK_FRESHNESS_WINDOW_MS } from "../settings.ts";
 import type { AccessAccessory, AccessAccessoryContext } from "../types.ts";
 import type { AccessAccessoryOwnership, AccessControllerPhase, AccessLoginOutcome, ConnectFailure, ConnectFailureType, ControllerIdentity, ControllerOwnershipKeys,
-  DecoratedSerial, MembershipClaims } from "../policy.ts";
-import { AccessApiError, AccessClient, isAccessWebhookDelivery, isPrivilegeRefusal, maskAddressCredentials, selectControllerUptime, selectDoorStates,
-  verifyWebhookSignature } from "unifi-access";
+  DecoratedSerial, MembershipClaims, MembershipEntry } from "../policy.ts";
+import { AccessApiError, AccessClient, isAccessWebhookDelivery, isPrivilegeRefusal, maskAddressCredentials, selectAccessPoints, selectControllerUptime,
+  selectDoorStates, verifyWebhookSignature } from "unifi-access";
 import type { AccessControllerConfig, AccessLogging, AccessOfficialWebhookEndpoint, AccessState, AccessStateDevice, ConnectIdentity, ConnectOptions,
   OfficialApi } from "unifi-access";
 import type { HomebridgePluginLogging, HttpListenerRequest, MqttClient, MqttPublishInit, Nullable } from "homebridge-plugin-utils";
-import { MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, debugGatedLog, formatErrorMessage, guardedDispatch, isHbpuAbortError, loopFaultReporter, membershipDelta,
+import { MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, debugGatedLog, formatErrorMessage, guardedDispatch, isHbpuAbortError, loopFaultReporter,
   mqttConnectionSettings, mqttTopic, onAbort, parseJson, prefixedLog, repeatDemotedLog, resolveNameOverride, retry, superviseLoop } from "homebridge-plugin-utils";
-import { accessoryOwnership, canTransition, composeConnectIdentity, controllerIdentity, createConnectRetryPolicy, createMembershipIdsSelector, deviceDisplayName,
-  deviceModel, deviceName, deviceRecord, deviceSerial, isManagedRecord, isSupportedAccessDevice, isUnsupportedSetup, orphanedWebhookRegistrations, projectedRecords,
-  recordByMac, serialForm, webhookDeliveryFresh, webhookEndpointPath, webhookEndpointUrl, webhookRegistrationPlan, webhookRegistrations,
-  webhookSignatureHeader } from "../policy.ts";
+import { accessoryOwnership, canTransition, composeConnectIdentity, controllerIdentity, createConnectRetryPolicy, createMembershipSelector, deviceDisplayName,
+  deviceModel, deviceName, deviceRecord, deviceSerial, isManagedRecord, isSupportedAccessDevice, isUnsupportedSetup, membershipVerdict, orphanedWebhookRegistrations,
+  projectedRecords, recordByIdentity, recordByMac, serialForm, webhookDeliveryFresh, webhookEndpointPath, webhookEndpointUrl, webhookRegistrationPlan,
+  webhookRegistrations, webhookSignatureHeader } from "../policy.ts";
 import type { AccessControllerOptions } from "../options.ts";
 import { AccessDeliveryLedger } from "../webhooks.ts";
 import type { AccessDevice } from "../devices/device.ts";
@@ -112,9 +112,14 @@ export class AccessController {
   // never consulted again. Definite-assignment typed because the gate's inert early return leaves it unwritten, a state the platform's own identity gate means never
   // arises in practice.
   readonly #identity!: ConnectIdentity;
+  /* The hubs this controller has said it leaves out of HomeKit, by their own record identity, so each is said once for as long as it stays out. A hub leaves this set
+   * once it drives a door again, one or several, which is what lets it be said afresh if it later loses its doors. It lives as long as the controller, because a
+   * reconnect re-reads the same hardware and saying it again on every recovery would be noise, while a restart builds a new controller that says it once more.
+   */
+  readonly #leftOutHubs: Set<string>;
   // This controller's own membership selector instance. The memo is one slot per instance, so a shared selector would be thrashed by two controllers' interleaved
   // stores and neither would keep its reference stability.
-  readonly #membershipSelector: (state: AccessState) => readonly string[];
+  readonly #membershipSelector: (state: AccessState) => readonly MembershipEntry[];
   #name: string;
   // Lifecycle phase, mutated only through transition().
   #phase: AccessControllerPhase;
@@ -140,7 +145,8 @@ export class AccessController {
     this.mqtt = null;
     // A controller that never connects prefixes every line it writes with this name, so the address it falls back to is named through unifi-access's mask.
     this.#name = nonEmptyName(accessOptions.name) ?? maskAddressCredentials(accessOptions.address);
-    this.#membershipSelector = createMembershipIdsSelector();
+    this.#leftOutHubs = new Set();
+    this.#membershipSelector = createMembershipSelector();
     this.#phase = "connecting";
     this.platform = platform;
     this.#shutdownController = new AbortController();
@@ -353,7 +359,7 @@ export class AccessController {
     // it instead.
     const state = this.client.state.snapshot();
 
-    for(const id of this.#membershipSelector(state)) {
+    for(const { id } of this.#membershipSelector(state)) {
 
       const device = deviceRecord(id, state);
 
@@ -918,9 +924,9 @@ export class AccessController {
 
       this.#reconcileMembership(state);
 
-      for await(const ids of this.client.state.observe(this.#membershipSelector, { signal: this.signal })) {
+      for await(const entries of this.client.state.observe(this.#membershipSelector, { signal: this.signal })) {
 
-        this.#reconcileMembership(this.client.state.snapshot(), ids);
+        this.#reconcileMembership(this.client.state.snapshot(), entries);
       }
     });
   }
@@ -1040,33 +1046,61 @@ export class AccessController {
   }
 
   /* Reconcile HomeKit membership against the controller's current device set. One engine handles both directions: an identity we have not configured is added, and a
-   * configured device whose identity has left is queued for removal. The content-memoized selector wakes the loop only on a genuine membership change, so the
-   * reconcile cost scales with real deltas rather than with how chatty the controller is.
+   * configured device whose identity has left is queued for removal. The memoized selector wakes the loop only on a genuine membership change, so the reconcile cost
+   * scales with real deltas rather than with how chatty the controller is.
    *
-   * The delta is taken against each configured device's own record identity, never against the map's keys - the map is keyed by accessory UUID, and diffing UUIDs
-   * against record identities would classify every configured device as simultaneously added and removed on every pass.
+   * The delta is taken by device identity, the identity each accessory is keyed by, and each member carries the record identity the client answers its handle by. A
+   * door keeps its identity while the record behind it changes - a hub moving between one door and several hands each door a record of its own or takes it back - so
+   * a configured device whose identity is still a member under another record follows its door: its instance is cleaned up and the same accessory is adopted again
+   * with the new record and its handle, keeping its services and its cache entry. The follow waits until the device's own record has left membership, so two members
+   * that ever named one identity could never trade the accessory between them on every wake. A record that comes to stand for another identity is the opposite case:
+   * the new identity is added as an accessory of its own, and the old one departs like any other.
+   *
+   * Additions and follows run ahead of the stability gate below, because neither takes anything out of HomeKit, so a door that moves while the controller is unsettled
+   * is never left on a handle that has gone dead.
    *
    * The per-device isolation is what keeps one device's fault from costing its siblings their place in HomeKit: without it, a single synchronous throw would unwind
    * the whole loop through superviseLoop's terminal catch and end additions and removals for every device on this controller. A device whose change failed is still
    * on the wrong side of the delta, so the next membership change or the next stability sweep retries it.
    */
-  #reconcileMembership(state: AccessState, ids = this.#membershipSelector(state)): void {
+  #reconcileMembership(state: AccessState, entries = this.#membershipSelector(state)): void {
 
-    const { toAdd, toRemove } = membershipDelta(ids, [...this.configuredDevices.values()].map(device => device.uda.unique_id));
+    this.#announceLeftOutHubs(state);
 
-    for(const id of toAdd) {
+    const configured = new Map([...this.configuredDevices.values()].map(device => [ device.id, device ]));
+    const ids = new Set(entries.map(entry => entry.id));
+
+    for(const { id, identity } of entries) {
+
+      const held = configured.get(identity);
+
+      // A device configured under this very record needs nothing, and one whose own record is still a member, under whatever identity, stays where it stands.
+      if(held && ((held.uda.unique_id === id) || ids.has(held.uda.unique_id))) {
+
+        continue;
+      }
 
       const device = deviceRecord(id, state);
 
-      if(device) {
+      if(!device) {
 
-        try {
+        continue;
+      }
 
-          this.addHomeKitDevice(device);
-        } catch(error) {
+      try {
 
-          this.log.error("Unable to add %s to HomeKit: %s.", this.getDeviceName(device), formatErrorMessage(error));
+        // The device follows its door: its instance ends here, leaving the accessory registered, and the adoption below takes the accessory up under the new record.
+        if(held) {
+
+          configured.delete(identity);
+          this.configuredDevices.delete(held.accessory.UUID);
+          held.cleanup();
         }
+
+        this.addHomeKitDevice(device);
+      } catch(error) {
+
+        this.log.error("Unable to add %s to HomeKit: %s.", this.getDeviceName(device), formatErrorMessage(error));
       }
     }
 
@@ -1077,20 +1111,64 @@ export class AccessController {
       return;
     }
 
-    for(const id of toRemove) {
+    const identities = new Set(entries.map(entry => entry.identity));
 
-      const accessDevice = this.deviceLookup(id);
+    for(const accessDevice of [...this.configuredDevices.values()]) {
 
-      if(accessDevice) {
+      if(identities.has(accessDevice.id)) {
 
-        try {
-
-          this.removeHomeKitDevice(accessDevice.accessory);
-        } catch(error) {
-
-          accessDevice.log.error("Unable to remove this device from HomeKit: %s.", formatErrorMessage(error));
-        }
+        continue;
       }
+
+      try {
+
+        this.removeHomeKitDevice(accessDevice.accessory);
+      } catch(error) {
+
+        accessDevice.log.error("Unable to remove this device from HomeKit: %s.", formatErrorMessage(error));
+      }
+    }
+  }
+
+  /* Say once why each hub left out of HomeKit is not there, read from the membership verdict itself, so this line and the membership walk can never disagree about
+   * which hubs those are. It runs wherever membership is reconciled - the seed at login, each membership wake, and the stability sweep - so a hub losing its last door
+   * mid-run is said at the wake that takes its accessory away. A hub adopted in Access mid-run with no door changes no member, so it is said at the next wake or
+   * sweep rather than at once. Only managed hardware is said, because a hub this controller does not manage is no hub of ours to explain.
+   */
+  #announceLeftOutHubs(state: AccessState): void {
+
+    for(const device of state.devices.values()) {
+
+      if(!isManagedRecord(device)) {
+
+        continue;
+      }
+
+      const verdict = membershipVerdict(device, state);
+
+      if((verdict !== "noDoor") && (verdict !== "noPortBinding")) {
+
+        this.#leftOutHubs.delete(device.unique_id);
+
+        continue;
+      }
+
+      if(this.#leftOutHubs.has(device.unique_id)) {
+
+        continue;
+      }
+
+      this.#leftOutHubs.add(device.unique_id);
+
+      if(verdict === "noDoor") {
+
+        this.log.info("%s: This hub is not added to HomeKit because UniFi Access assigns it no door.", this.getDeviceName(device));
+
+        continue;
+      }
+
+      this.log.info("%s: This hub is not added to HomeKit because its doors can be seen only with a username and password configured for this controller.",
+        this.getDeviceName(device));
     }
   }
 
@@ -1251,7 +1329,7 @@ export class AccessController {
       return false;
     }
 
-    // Generate this device's accessory identity. For an Enterprise hub we can't rely on the MAC address alone, since one drives several doors.
+    // Generate this device's accessory identity. For a door of a multi-door hub we can't rely on the MAC address alone, since one hub drives several doors.
     const uuid = this.#accessoryUuid(device);
     let accessory = this.platform.accessories.find(x => x.UUID === uuid);
 
@@ -1359,10 +1437,24 @@ export class AccessController {
     // Grab our instance of the Access device, if it exists.
     const accessDevice = this.configuredDevices.get(accessory.UUID);
 
-    // See if we can name the device from our own instance or, for an accessory we never configured, from the controller's own record of it.
+    /* See if we can name the device from our own instance or, for an accessory we never configured, from the controller's own record of it. An accessory recording
+     * the identity it was minted under is named by the record composing that identity, a door of a hub driving several included, so a door whose record has gone
+     * is named by nothing rather than by its hub. Only one recording no identity is named by the hardware its context names.
+     */
     const state = this.#liveClient()?.state.snapshot();
-    const mac = accessory.context.mac;
-    const device = accessDevice?.uda ?? (((state !== undefined) && (mac !== undefined)) ? recordByMac(mac, state.devices.values()) : undefined);
+    const { id, mac } = accessory.context;
+    let device = accessDevice?.uda;
+
+    if(!device && (state !== undefined)) {
+
+      if(id !== undefined) {
+
+        device = recordByIdentity(id, [ ...state.devices.values(), ...selectAccessPoints(state) ]);
+      } else if(mac !== undefined) {
+
+        device = recordByMac(mac, state.devices.values());
+      }
+    }
 
     this.log.info("%s: Removing %s from HomeKit.%s", device ? this.getDeviceName(device) : accessDevice?.accessoryName ?? accessory.displayName,
       device ? this.resolveDeviceModel(device) : "device", reason ? " " + reason : "");
@@ -1429,33 +1521,13 @@ export class AccessController {
     this.mqtt?.publishGuarded(topic, payload, init);
   }
 
-  /**
-   * Lookup a device by its identifier and return it if it exists.
-   *
-   * @param deviceId - The device's record identity.
-   *
-   * @returns The configured device, or `null`.
-   */
-  public deviceLookup(deviceId: string): Nullable<AccessDevice> {
-
-    for(const device of this.configuredDevices.values()) {
-
-      if(device.uda.unique_id === deviceId) {
-
-        return device;
-      }
-    }
-
-    return null;
-  }
-
   /* Utility to generate a nicely formatted device string, in the form: Device Name [Device Type] (address: IP address id: device identity).
    *
    * An empty or missing name falls back to the model, as the HomeKit name does, so a device carrying no alias and no name, or an empty one, is named by its model
    * rather than by a blank where the name belongs.
    *
-   * The identity clause establishes the exact string a per-device feature option and an MQTT topic address this device by, an Enterprise port's qualifier
-   * included, so a user reading the startup log has the spelling to type. The parenthetical carries what the record actually establishes and nothing more: the
+   * The identity clause establishes the exact string a per-device feature option and an MQTT topic address this device by, a door's port qualifier included, so a
+   * user reading the startup log has the spelling to type. The parenthetical carries what the record actually establishes and nothing more: the
    * official API's inventory reports no address at all, and a device it names by an identifier that is not address-shaped carries no hardware identity either, so
    * each clause is present only where its own fact is rather than rendering a label over an absent value.
    */
@@ -1572,8 +1644,8 @@ export class AccessController {
 
   /* The one statement of which accessories are this controller's to act on: one stamped by a key we answer by, or one whose context names the hardware of a device
    * this controller projects, in any spelling. The identity claim is the stronger proof of the two, since a key is whatever was written into the context when the
-   * accessory was created while the MAC address names the hardware itself. The context carries no port qualifier and the claim needs none: every port of an
-   * Enterprise hub shares the hub's hardware, and the port grain is answered by the accessory UUID against membership, which every caller that can act on the
+   * accessory was created while the MAC address names the hardware itself. The context's MAC address carries no port qualifier and the claim needs none: every door
+   * of a multi-door hub shares the hub's hardware, and the door grain is answered by the accessory UUID against membership, which every caller that can act on the
    * answer reads first.
    *
    * A caller holding the claims passes them in and one that does not lets the predicate derive them from the live snapshot once, after the key test, so the common

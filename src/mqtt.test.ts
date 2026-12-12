@@ -136,19 +136,21 @@ test("the catalog declares the wire topics every subscriber already relies on", 
     rel: "rel",
     ren: "ren",
     rex: "rex",
-    sidedoorDps: "sidedoor/dps",
-    sidedoorLock: "sidedoor/lock",
-    sidedoorUnlock: "sidedoor/unlock",
     tamper: "tamper",
     telemetry: "telemetry",
     unlock: "unlock"
   });
 
-  // One composition through the library, so the identity-scoped tail a nested topic composes to is stated here rather than only inferred from the tail above.
-  assert.equal(mqttTopic("AABBCCDDEEFF", mqttTopics.sidedoorLock.topic), "AABBCCDDEEFF/sidedoor/lock");
+  // One composition through the library, so the identity-scoped tail a door of a multi-door hub composes to is stated here rather than only inferred from the tail
+  // above: every door carries its own topics under its own identity.
+  assert.equal(mqttTopic("AABBCCDDEEFF-PORT2", mqttTopics.lock.topic), "AABBCCDDEEFF-PORT2/lock");
 
   // The device column travels with the entries, which is what lets the renderer print a device cell for every row at the docs build.
   assert.equal(mqttTopics[MQTT_DEVICE_COLUMN].heading, "Access Device Type");
+
+  // Every door of a multi-door hub carries its own door position topic, each family named for its doors.
+  assert.deepEqual(mqttTopics.dps.devices.map(device => mqttTopics[MQTT_DEVICE_COLUMN].vocabulary[device]), [ "UA Ultra", "UA Hub", "UA Hub Door Mini",
+    "UA Gate doors", "UA Retrofit Hub doors", "Access Enterprise hub doors" ]);
 });
 
 test("the catalog carries the library's availability entry for every device and the controller, under a heading of its own", () => {

@@ -337,7 +337,7 @@ test("the row policy answers a wired hub's rows from the entry the store establi
   const entry = selectDoorStates(state).get("door1");
 
   // The wiring pair reads live and the input reads closed, so the seeded entry answers both rows - and no tamper row appears on a hub without the capability.
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: { main: { entry } }, kind: "device", state })), [ [ "lock", "Locked" ], [ "door", "Closed" ] ]);
+  assert.deepEqual(idValues(composeStatusRows({ device, entry, kind: "device", state })), [ [ "lock", "Locked" ], [ "door", "Closed" ] ]);
 });
 
 test("the row policy degrades each absent or unwired reading to the placeholder dash", () => {
@@ -351,17 +351,17 @@ test("the row policy degrades each absent or unwired reading to the placeholder 
 
   assert.ok(device);
 
-  const entryOf = (members: Partial<AccessDoorStateEntry>): { entry: AccessDoorStateEntry } => ({ entry: { location_id: "door1", ...members } });
+  const entryOf = (members: Partial<AccessDoorStateEntry>): AccessDoorStateEntry => ({ location_id: "door1", ...members });
 
   // An absent lock member degrades the lock row while the established position stands.
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: { main: entryOf({ dps: "close" }) }, kind: "device", state })),
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "close" }), kind: "device", state })),
     [ [ "lock", "" ], [ "door", "Closed" ] ]);
 
   // A dps of "none" - the controller positively reporting an unwired sensor - answers the door row exactly as an absent dps does: the two independent no-evidence
   // readings degrade identically.
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: { main: entryOf({ dps: "none", lock: "locked" }) }, kind: "device", state })),
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ dps: "none", lock: "locked" }), kind: "device", state })),
     [ [ "lock", "Locked" ], [ "door", "" ] ]);
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: { main: entryOf({ lock: "locked" }) }, kind: "device", state })),
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: entryOf({ lock: "locked" }), kind: "device", state })),
     [ [ "lock", "Locked" ], [ "door", "" ] ]);
 });
 
@@ -387,7 +387,7 @@ test("the row policy refuses a rex-configured Ultra's door row and serves a dps-
   const rexDevice = rexState.devices.get("device1");
 
   assert.ok(rexDevice);
-  assert.deepEqual(idValues(composeStatusRows({ device: rexDevice, entries: { main: { entry } }, kind: "device", state: rexState })),
+  assert.deepEqual(idValues(composeStatusRows({ device: rexDevice, entry, kind: "device", state: rexState })),
     [ [ "lock", "" ], [ "door", "" ] ]);
 
   const dpsStore = createStateStore({});
@@ -398,7 +398,7 @@ test("the row policy refuses a rex-configured Ultra's door row and serves a dps-
   const dpsDevice = dpsState.devices.get("device1");
 
   assert.ok(dpsDevice);
-  assert.deepEqual(idValues(composeStatusRows({ device: dpsDevice, entries: { main: { entry } }, kind: "device", state: dpsState })),
+  assert.deepEqual(idValues(composeStatusRows({ device: dpsDevice, entry, kind: "device", state: dpsState })),
     [ [ "lock", "" ], [ "door", "Open" ] ]);
 });
 
@@ -420,7 +420,7 @@ test("the row policy answers the tamper row all three ways", () => {
 
     assert.ok(device);
 
-    return idValues(composeStatusRows({ device, entries: {}, kind: "device", state }));
+    return idValues(composeStatusRows({ device, entry: undefined, kind: "device", state }));
   };
 
   // Reported tampering, reported none, and never reported: the third state is tamperState's own boolean-or-undefined contract and renders the dash.
@@ -438,33 +438,35 @@ test("the row policy answers the tamper row all three ways", () => {
   assert.deepEqual(rowsFor(tamperHub({ "tamper_event": "false", "tampering": "off" })), [ [ "lock", "" ], [ "door", "" ], [ "tamper", "" ] ]);
 });
 
-test("the row policy assigns a UA Gate's four rows to the doors their roles name", () => {
+test("the row policy labels a UA Gate's vehicle gate for the gate and reads its pedestrian door's position by that door's own sensor rule", () => {
 
   const store = createStateStore({});
-  const gate = bareHub("device1", MAC_ONE, { device_type: "UGT" });
 
-  store.applyRefreshDocuments({ controller: null, topology: doorsTopology([{ devices: [gate], id: "door1" }]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorsTopology([{ devices: [bareHub("device1", MAC_ONE, { device_type: "UGT" })], id: "door1" }]) });
 
   const state = store.snapshot();
-  const device = state.devices.get("device1");
+  const record = state.devices.get("device1");
 
-  assert.ok(device);
+  assert.ok(record);
 
-  // The main and side doors carry DIFFERENT lock and dps values, so a main/side swap is a red test rather than an invisible pass.
-  const rows = composeStatusRows({ device, entries: {
+  const vehicle = { ...record, source_id: "port1" };
+  const pedestrian = { ...record, source_id: "port2" };
+  const open = { dps: "open", location_id: "door1", lock: "unlocked" } as const;
 
-    main: { entry: { dps: "open", location_id: "door1", lock: "unlocked" } },
-    side: { entry: { dps: "close", location_id: "door2", lock: "locked" } }
-  }, kind: "device", state });
+  // The vehicle gate's position is always reported, so its door row reads the entry, under the label of what it drives.
+  const gateRows = composeStatusRows({ device: vehicle, entry: open, kind: "device", state });
 
-  assert.deepEqual(idValues(rows), [ [ "lock", "Unlocked" ], [ "door", "Open" ], [ "sidelock", "Locked" ], [ "sidedoor", "Closed" ] ]);
+  assert.deepEqual(idValues(gateRows), [ [ "lock", "Unlocked" ], [ "door", "Open" ] ]);
+  assert.deepEqual(gateRows.map((row) => row.label), [ "Lock", "Gate" ]);
 
-  // The gate's labels name what the hardware drives.
-  assert.deepEqual(rows.map((row) => row.label), [ "Lock", "Gate", "Side door lock", "Side door" ]);
+  // The pedestrian door is a door like any other: its row reads a wired sensor's position, and dashes one positively reported unwired or never established.
+  const doorRows = composeStatusRows({ device: pedestrian, entry: open, kind: "device", state });
 
-  // Without a discovered side door, the side pair is absent rather than dashed.
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: { main: { entry: undefined } }, kind: "device", state })),
-    [ [ "lock", "" ], [ "door", "" ] ]);
+  assert.deepEqual(idValues(doorRows), [ [ "lock", "Unlocked" ], [ "door", "Open" ] ]);
+  assert.deepEqual(doorRows.map((row) => row.label), [ "Lock", "Door" ]);
+  assert.deepEqual(idValues(composeStatusRows({ device: pedestrian, entry: { ...open, dps: "none" }, kind: "device", state })), [ [ "lock", "Unlocked" ],
+    [ "door", "" ] ]);
+  assert.deepEqual(idValues(composeStatusRows({ device: pedestrian, entry: undefined, kind: "device", state })), [ [ "lock", "" ], [ "door", "" ] ]);
 });
 
 test("the row policy answers a reader its access methods row alone and the API and uptime rows for the controller", () => {
@@ -481,7 +483,7 @@ test("the row policy answers a reader its access methods row alone and the API a
 
   // A reader carries no door state, so the methods row is the whole of its row set - here composed for hardware offering no method at all, which renders as the
   // placeholder dash rather than as no row.
-  assert.deepEqual(composeStatusRows({ device, entries: {}, kind: "device", state }),
+  assert.deepEqual(composeStatusRows({ device, entry: undefined, kind: "device", state }),
     [{ choices: [], id: "methods", kind: "choices", label: "Access Methods" }]);
 
   // The controller arm before any controller document answers the API row followed by the uptime row's honest absence, and the order is asserted rather than
@@ -516,7 +518,7 @@ test("the access methods row states what the record's configuration rows say, in
 
   // The whole row rather than a projection of it: the label the panel renders, the tag that makes it the choices form, and no width reservation at all - the
   // rendered list is its own.
-  assert.deepEqual(composeStatusRows({ device, entries: {}, kind: "device", state }), [{
+  assert.deepEqual(composeStatusRows({ device, entry: undefined, kind: "device", state }), [{
 
     choices: [ { label: "NFC", selected: true }, { label: "PIN", selected: true }, { label: "QR Code", selected: false } ],
     id: "methods",
@@ -537,7 +539,7 @@ test("the access methods row lists only the methods the hardware's capabilities 
 
     assert.ok(device);
 
-    return idValues(composeStatusRows({ device, entries: {}, kind: "device", state }));
+    return idValues(composeStatusRows({ device, entry: undefined, kind: "device", state }));
   };
 
   // Every one of these rows says yes, so what the list leaves out is decided by the capabilities alone.
@@ -565,7 +567,7 @@ test("the access methods row omits a method the record never mentioned, and no o
 
     assert.ok(device);
 
-    return idValues(composeStatusRows({ device, entries: {}, kind: "device", state }));
+    return idValues(composeStatusRows({ device, entry: undefined, kind: "device", state }));
   };
 
   const capable = [ "is_reader", "nfc_card_easy_provision", "pin_code" ];
@@ -601,7 +603,7 @@ test("the access methods row leaves out a method whose row is filed under anothe
   const device = state.devices.get("reader1");
 
   assert.ok(device);
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: {}, kind: "device", state })), [[ "methods", "[ ] QR Code" ]]);
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: undefined, kind: "device", state })), [[ "methods", "[ ] QR Code" ]]);
 });
 
 test("a hub that is also a reader carries its access methods beneath its door rows", () => {
@@ -620,7 +622,7 @@ test("a hub that is also a reader carries its access methods beneath its door ro
   assert.ok(device);
 
   // The rows the door drives still lead the set exactly as they do for a hub that reads no credentials, and the methods row follows them.
-  assert.deepEqual(idValues(composeStatusRows({ device, entries: { main: { entry: selectDoorStates(state).get("door1") } }, kind: "device", state })),
+  assert.deepEqual(idValues(composeStatusRows({ device, entry: selectDoorStates(state).get("door1"), kind: "device", state })),
     [ [ "lock", "Locked" ], [ "door", "Closed" ], [ "methods", "[x] PIN" ] ]);
 });
 
@@ -820,25 +822,29 @@ test("a configuration row change on a reader's methods surfaces as the choices a
   assert.deepEqual(forSerial(frames, SERIAL_ONE), []);
 });
 
-test("one port of an Enterprise hub gets a view of its own, and the hub that hosts it gets none", async () => {
+test("one door of an Enterprise hub gets a view of its own, and the hub that hosts it gets none", async () => {
 
   const store = createStateStore({});
 
-  /* A plain hub on one door and a building-hosted Enterprise hub on the other. The Enterprise record carries the building as its location, which is the shape the
-   * unifi-access classifies as building-hosted, so what this plugin projects is the hub's port rather than the hub - and a view has to follow that split exactly.
+  /* A plain hub on one door and an Enterprise hub driving two others. A hub driving several doors is split by unifi-access into one record per door, so what this
+   * plugin projects is each of the hub's doors rather than the hub - and a view has to follow that split exactly.
    */
   store.applyRefreshDocuments({ controller: null, topology: doorsTopology([
     { devices: [wiredHub("device1", MAC_ONE)], id: "door1" },
     { devices: [wiredHub("device2", MAC_TWO, { device_type: "UAH-Ent",
-      extensions: [{ device_id: "device2", extension_name: "port_setting", source_id: "port1", target_config: [], target_name: "Front Door", target_type: "door",
-        target_value: "door2", unique_id: "port-2-1" }],
-      location_id: ROOT_ID })], id: "door2" }
+      extensions: [ { device_id: "device2", extension_name: "port_setting", source_id: "port1", target_config: [], target_name: "Front Door", target_type: "door",
+        target_value: "door2", unique_id: "port-2-1" }, gatePort({ deviceId: "device2", doorId: "door3", name: "Back Door", port: "port2" }) ],
+      location_id: ROOT_ID })], id: "door2" },
+    { devices: [], id: "door3" }
   ]) });
+
+  // The door's own reading, which reaches its state through the door's own rail as a split door's does.
+  store.dispatch(doorEvent("door2", { dps: "close", dps_connected: true, lock: "locked" }));
 
   const record = store.snapshot().devices.get("device1");
   const port = selectAccessPoints(store.snapshot()).find((candidate) => candidate.unique_id === "port-2-1");
 
-  assert.ok(port, "the library must synthesize the Enterprise hub's port, which is the device this whole arm is about");
+  assert.ok(port, "the library must split out the Enterprise hub's door, which is the device this whole arm is about");
 
   const { client } = makeClient(store, [ { doorId: "door1", record }, { doorId: "door2", port: true, record: port } ]);
   const frames: StatusEvent[] = [];
@@ -895,8 +901,8 @@ test("a token-only device view renders its census record's door and lock rows, a
 
   /* A client holding an API token alone reads the controller through the official API's listings, so its store is seeded by a census rather than a topology. The
    * records are written as unifi-access projects an inventory entry (officialDeviceRecord in its census module, which the package does not export): the members
-   * the listing carries, the hardware address derived from the identity, and nothing else. The census places nothing under a topology root, so the Enterprise
-   * hub reads as building-hosted and the plugin projects no device for it.
+   * the listing carries, the hardware address derived from the identity, and nothing else. The census carries no port bindings, so the Enterprise hub's doors
+   * cannot be addressed and the plugin projects no device for it.
    */
   const censusHub = (uniqueId: string, overrides: Partial<AccessStateDevice> = {}): AccessStateDevice => ({ alias: "", capabilities: ["is_hub"],
     connected_uah_id: "", device_type: "UAH", is_adopted: true, is_connected: true, is_managed: true, is_online: true, location_id: "door1",
@@ -1557,69 +1563,85 @@ test("a throwing door resolution degrades the view to absence and starts no door
   assert.deepEqual(forSerial(frames, SERIAL_ONE), []);
 });
 
-test("a UA Gate view drives the shared discovery through the live client and assigns each role its own door", async () => {
+test("each door of a UA Gate gets a view of its own, the vehicle gate's under the gate's label and the pedestrian door's by its own sensor rule", async () => {
 
   const store = createStateStore({});
   const gate = bareHub("device1", MAC_ONE, {
 
     device_type: "UGT",
-    door: { unique_id: "door1" },
-    extensions: gatePorts({ deviceId: "device1", main: { name: "Door door1", unique_id: "door1" }, side: { name: "Door door2", unique_id: "door2" } })
+    extensions: gatePorts({ deviceId: "device1", pedestrian: { name: "Door door2", unique_id: "door2" }, vehicle: { name: "Door door1", unique_id: "door1" } }),
+    location_id: ROOT_ID
   });
 
   store.applyRefreshDocuments({ controller: null, topology: doorsTopology([ { devices: [gate], id: "door1" }, { devices: [], id: "door2" } ]) });
 
-  // The two doors carry DIFFERENT values, so each row's value proves which door its role resolved to.
+  // The two doors carry DIFFERENT values, so each view's rows prove which door it resolved to.
   store.dispatch(doorEvent("door1", { dps: "open", dps_connected: true, lock: "unlocked" }));
   store.dispatch(doorEvent("door2", { dps: "close", dps_connected: true, lock: "locked" }));
 
-  const { client } = makeClient(store);
+  const [ vehicle, pedestrian ] = selectAccessPoints(store.snapshot());
+  const { client } = makeClient(store, [ { doorId: "door1", port: true, record: vehicle }, { doorId: "door2", port: true, record: pedestrian } ]);
   const frames: StatusEvent[] = [];
   const feed = new AccessStatusFeed({ connect: async (): Promise<StatusFeedClient> => client, log: noopLog, push: (event): void => void frames.push(event) });
 
-  feed.context(contextRequest([SERIAL_ONE]));
+  feed.context(contextRequest([ SERIAL_ONE, SERIAL_ONE + "-PORT1", SERIAL_ONE + "-PORT2" ]));
+  await feed.view(SERIAL_ONE + "-PORT1");
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  const gateRows = frameOf(forSerial(frames, SERIAL_ONE + "-PORT1"), 1, "snapshot").rows;
+
+  assert.deepEqual(idValues(gateRows), [ [ "lock", "Unlocked" ], [ "door", "Open" ] ]);
+  assert.deepEqual(gateRows.map((row) => row.label), [ "Lock", "Gate" ]);
+
+  frames.length = 0;
+  await feed.view(SERIAL_ONE + "-PORT2");
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  const doorRows = frameOf(forSerial(frames, SERIAL_ONE + "-PORT2"), 0, "snapshot").rows;
+
+  assert.deepEqual(idValues(doorRows), [ [ "lock", "Locked" ], [ "door", "Closed" ] ]);
+  assert.deepEqual(doorRows.map((row) => row.label), [ "Lock", "Door" ]);
+
+  // The pedestrian door's loop is live on its own door, and a sensor reported unwired takes its position row to the placeholder.
+  frames.length = 0;
+  store.dispatch(doorEvent("door2", { dps: "none", dps_connected: false, lock: "locked" }));
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  const doorFrames = forSerial(frames, SERIAL_ONE + "-PORT2");
+
+  assert.deepEqual(doorFrames.map((frame) => frame.kind), ["row"]);
+  assert.deepEqual(frameOf(doorFrames, 0, "row").row, { id: "door", value: "" });
+
+  // The gate's own serial is no device of its own once its doors are, so its view carries no rows.
+  frames.length = 0;
   await feed.view(SERIAL_ONE);
   await settle(DISPATCH_SETTLE_TURNS);
 
-  const answer = forSerial(frames, SERIAL_ONE);
-
-  assert.deepEqual(answer.map((frame) => frame.kind), [ "connecting", "snapshot", "availability" ]);
-  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "lock", "Unlocked" ], [ "door", "Open" ], [ "sidelock", "Locked" ],
-    [ "sidedoor", "Closed" ] ]);
-
-  // The side role's loop is live: the side door's change surfaces on the side rows alone.
-  frames.length = 0;
-  store.dispatch(doorEvent("door2", { dps: "open", dps_connected: true, lock: "locked" }));
-  await settle(DISPATCH_SETTLE_TURNS);
-
-  const sideFrames = forSerial(frames, SERIAL_ONE);
-
-  assert.deepEqual(sideFrames.map((frame) => frame.kind), ["row"]);
-  assert.deepEqual(frameOf(sideFrames, 0, "row").row, { id: "sidedoor", value: "Open" });
+  assert.deepEqual(idValues(frameOf(forSerial(frames, SERIAL_ONE), 0, "snapshot").rows), []);
 });
 
-test("a UA Gate view whose record binds port 2 alone renders the main rows as placeholders and the side rows from that port's door", async () => {
+test("a UA Gate driving one door gets one view under that door's port, resolved through the gate's own handle", async () => {
 
   const store = createStateStore({});
   const gate = bareHub("device1", MAC_ONE, { device_type: "UGT",
-    extensions: [gatePort({ deviceId: "device1", doorId: "door2", name: "Door door2", port: "port2", relayKey: GATE_DOOR_LOCK_RELAY })] });
+    extensions: [gatePort({ deviceId: "device1", doorId: "door2", name: "Door door2", port: "port2", relayKey: GATE_DOOR_LOCK_RELAY })], location_id: ROOT_ID });
 
   store.applyRefreshDocuments({ controller: null, topology: doorsTopology([ { devices: [gate], id: "door1" }, { devices: [], id: "door2" } ]) });
 
-  // Each door carries a reading of its own, so a main row borrowing one is a red test rather than an invisible pass.
+  // Each door carries a reading of its own, so a view borrowing the other door's is a red test rather than an invisible pass.
   store.dispatch(doorEvent("door1", { dps: "open", dps_connected: true, lock: "unlocked" }));
   store.dispatch(doorEvent("door2", { dps: "close", dps_connected: true, lock: "locked" }));
 
-  const { client } = makeClient(store);
+  const { client } = makeClient(store, [{ doorId: "door2", record: store.snapshot().devices.get("device1") }]);
   const frames: StatusEvent[] = [];
   const feed = new AccessStatusFeed({ connect: async (): Promise<StatusFeedClient> => client, log: noopLog, push: (event): void => void frames.push(event) });
 
-  feed.context(contextRequest([SERIAL_ONE]));
-  await feed.view(SERIAL_ONE);
+  feed.context(contextRequest([SERIAL_ONE + "-PORT2"]));
+  await feed.view(SERIAL_ONE + "-PORT2");
   await settle(DISPATCH_SETTLE_TURNS);
 
-  const answer = forSerial(frames, SERIAL_ONE);
+  const answer = forSerial(frames, SERIAL_ONE + "-PORT2");
 
   assert.deepEqual(answer.map((frame) => frame.kind), [ "connecting", "snapshot", "availability" ]);
-  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "lock", "" ], [ "door", "" ], [ "sidelock", "Locked" ], [ "sidedoor", "Closed" ] ]);
+  assert.deepEqual(idValues(frameOf(answer, 1, "snapshot").rows), [ [ "lock", "Locked" ], [ "door", "Closed" ] ]);
 });

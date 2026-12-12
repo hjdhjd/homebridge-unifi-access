@@ -3,23 +3,23 @@
  * controller.test.ts: Tests for the controller's delayed removals and its membership resolution.
  */
 /* eslint-disable camelcase */
-import { ACCESSORY_SAVE_WINDOW_MS, APIEvent, HAPStatus, HbpuAbortError, membershipDelta, retry } from "homebridge-plugin-utils";
+import { ACCESSORY_SAVE_WINDOW_MS, APIEvent, HAPStatus, HbpuAbortError, retry } from "homebridge-plugin-utils";
 import { ACCESS_MQTT_TOPIC, ACCESS_REMOVAL_STABILITY_WINDOW, ACCESS_WEBHOOK_EVENTS, ACCESS_WEBHOOK_EVENT_LIST, ACCESS_WEBHOOK_FRESHNESS_WINDOW_MS, PLATFORM_NAME,
   PLUGIN_NAME } from "../settings.ts";
 import { ACCESS_RECOVERY_REFUSAL_SCHEDULE_MS, AccessApiError, AccessAuthError, AccessAuthorizationError, AccessBootstrapError, AccessCertificateError, AccessClient,
   AccessConfigurationError,
-  AccessNetworkError, AccessRequestError, AccessTimeoutError, createStateStore, selectAccessPoints } from "unifi-access";
+  AccessNetworkError, AccessRequestError, AccessTimeoutError, createStateStore, hubDoorScopes } from "unifi-access";
 import type { API, Logging } from "homebridge";
 import type { AccessAccessory, AccessAccessoryContext } from "../types.ts";
-import type { AccessControllerConfig, AccessEventPacket, AccessLogging, AccessOfficialWebhookEndpoint, AccessOfficialWebhookEndpointWrite, ConnectOptions,
-  OfficialApi } from "unifi-access";
+import type { AccessBootstrapConfig, AccessControllerConfig, AccessEventPacket, AccessLogging, AccessOfficialWebhookEndpoint, AccessOfficialWebhookEndpointWrite,
+  AccessStateDevice, ConnectOptions, OfficialApi } from "unifi-access";
 import type { CapturingLog, TestMqttClient, TestMqttPublish } from "homebridge-plugin-utils/testing";
-import { Characteristic, ROOT_ID, Service, accessoryUuid, buildingTopology, hubRecord, labeledLines, makeClientDouble, makePlatformDouble, makeTestAccessory,
-  makeTestApi, platformInternals, readerRecord, savesOn } from "../testing.helpers.ts";
+import { Characteristic, ROOT_ID, Service, accessoryUuid, doorsTopology, gatePort, handleRecord, hubRecord, labeledLines, makeClientDouble, makePlatformDouble,
+  makeTestAccessory, makeTestApi, platformInternals, readerRecord, savesOn } from "../testing.helpers.ts";
 import { EventEmitter, on } from "node:events";
 import { TestClock, TestHttpListener, TestMqttClientFactory, capturingLog, drainClock, expectAt, formatLogEntry, hapStatus, linesAt, settle, settlePastMqttEnd,
   silentLog, triggerGet, triggerSet } from "homebridge-plugin-utils/testing";
-import { createMembershipIdsSelector, deviceModel, serialForm } from "../policy.ts";
+import { createMembershipSelector, deviceModel, serialForm } from "../policy.ts";
 import { ACCESS_WEBHOOK_EVENT_PREFIX } from "./events.ts";
 import { AccessController } from "./controller.ts";
 import type { AccessControllerConnect } from "./controller.ts";
@@ -50,9 +50,17 @@ const LONG_UP_CONTROLLER = { host: { mac: CONTROLLER_MAC, uptime: ACCESS_REMOVAL
  */
 const DISPATCH_SETTLE_TURNS = 2;
 
-/* The Enterprise topology the arms below read: a plain hub, a building-hosted Enterprise hub whose single port extension is what the expansion synthesizes a
- * device from, and a managed record carrying a device type this plugin cannot project. One fixture serves them because each arm is about a different consumer of
- * the records this fixture returns.
+/* A topology placing every device at one door, as hardware serving a door is placed, so a hub drives that door unless an arm places it elsewhere. A hub placed at
+ * the building with no port bound drives no door, and membership leaves it out.
+ */
+function doorTopology(devices: Record<string, unknown>[]): AccessBootstrapConfig {
+
+  return doorsTopology([{ devices, id: "door1" }]);
+}
+
+/* The Enterprise topology the arms below read: a plain hub, an Enterprise hub placed at the building whose one bound port makes it a member as itself, under that
+ * port's identity, and a managed record carrying a device type this plugin cannot project. One fixture serves them because each arm is about a different consumer
+ * of the records this fixture returns.
  */
 // The plain hub of that topology, named on its own because the adoption arm stands one device up and nothing else, and both callers must read one record rather than
 // two that happen to agree.
@@ -506,7 +514,7 @@ test("a restored characteristic refuses ahead of the login, follows the hub a re
 
   t.after(() => void api.emit(APIEvent.SHUTDOWN));
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([reader]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([reader]) });
 
   const client = makeClientDouble({ connection, controllerInfo: null, handles: new Map([[ reader.unique_id, deviceHandle(reader) ]]), store });
   const controller = new AccessController(platform, { address: "1.2.3.4", tokens: { access: "t" } }, async (): Promise<AccessClient> => client);
@@ -592,7 +600,7 @@ test("a device whose adoption throws costs its siblings nothing: the next device
     const late = namedHubRecord("Late Hub", "late", "aabbccddee06");
     const fault: HandleFault = { active: true, lifetimes: [] };
 
-    store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([ plain, departing ]) });
+    store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([ plain, departing ]) });
 
     // The removal delay is off, so the departure in the failing pass is decided in that pass rather than armed for later, and the accessory list reads its verdict.
     const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles: new Map([ [ "faulty", faultingHandle(faulty, fault) ],
@@ -604,7 +612,7 @@ test("a device whose adoption throws costs its siblings nothing: the next device
     await harness.controller.login();
 
     // One membership change that adds the faulting hub ahead of a healthy one and takes a configured hub away.
-    store.applyRefreshDocuments({ controller: null, topology: buildingTopology([ plain, faulty, newcomer ]) });
+    store.applyRefreshDocuments({ controller: null, topology: doorTopology([ plain, faulty, newcomer ]) });
 
     await settle(DISPATCH_SETTLE_TURNS);
 
@@ -620,7 +628,7 @@ test("a device whose adoption throws costs its siblings nothing: the next device
 
     // The next membership change retries the failed adoption on the accessory it already registered, and the device list is still observing to see that change.
     fault.active = false;
-    store.applyRefreshDocuments({ controller: null, topology: buildingTopology([ plain, faulty, newcomer, late ]) });
+    store.applyRefreshDocuments({ controller: null, topology: doorTopology([ plain, faulty, newcomer, late ]) });
 
     await settle(DISPATCH_SETTLE_TURNS);
 
@@ -637,7 +645,7 @@ test("a device whose removal throws costs the departure behind it nothing, and s
   const plain = plainHubRecord();
   const departing = returnedHubRecord();
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([ plain, departing ]) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([ plain, departing ]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } },
     handles: new Map([ [ "plain", deviceHandle(plain) ], [ "returned", deviceHandle(departing) ] ]), options: ["Disable.Controller.DelayDeviceRemoval"], store });
@@ -656,7 +664,7 @@ test("a device whose removal throws costs the departure behind it nothing, and s
     throw new Error("The device could not be torn down");
   });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
 
   await settle(DISPATCH_SETTLE_TURNS);
 
@@ -671,7 +679,7 @@ test("an orphan whose removal throws costs the orphans behind it nothing, and th
   const plain = plainHubRecord();
 
   // No device stands behind the seed pass, so the sweep has the cache to itself and a later membership change is what proves the subscription.
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles: new Map([[ "plain", deviceHandle(plain) ]]), store });
 
@@ -702,7 +710,7 @@ test("an orphan whose removal throws costs the orphans behind it nothing, and th
   assert.deepEqual(harness.errors, ["Test Controller: Unable to remove Stuck Hub from HomeKit: Homebridge refused the removal."],
     "and the fault is said once, through the controller's log, naming the accessory");
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([plain]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([plain]) });
 
   await settle(DISPATCH_SETTLE_TURNS);
 
@@ -716,7 +724,7 @@ test("a delayed removal whose retirement throws costs the removal due beside it 
   // The removal delay is on, as it is by default, so each departure arms a timer and is removed only when it fires, outside the pass that raised it.
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   // Departures naming hardware the topology does not carry, armed together so they come due on one advance, the first of them refusing to leave.
   const stuck = accessory("AABBCCDDEE98", { controller: CONTROLLER_MAC, id: "AABBCCDDEE98", mac: "AABBCCDDEE98" }, "Stuck Hub");
   const departed = accessory("AABBCCDDEE99", { controller: CONTROLLER_MAC, id: "AABBCCDDEE99", mac: "AABBCCDDEE99" });
@@ -755,7 +763,7 @@ test("a device whose alias HomeKit can display nothing of is minted under the ne
   const store = createStateStore({});
 
   // No handle answers any device here, so adoption stops at the accessory it minted and registered, and what the arm reads is the mint's name alone.
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([ hubRecord({ alias: "\u{1F6AA}", mac: "aabbccddee04", name: "Front Door",
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([ hubRecord({ alias: "\u{1F6AA}", mac: "aabbccddee04", name: "Front Door",
     unique_id: "front" }), hubRecord({ alias: "\u{1F6AA}", mac: "aabbccddee05", name: "...", unique_id: "bare" }) ]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
@@ -776,7 +784,7 @@ test("a device whose alias carries a character HomeKit cannot display is named i
   const store = createStateStore({});
 
   // The alias keeps a name HomeKit can carry once its naming rules clean it, so the name the accessory is registered under and the log's name for the device part.
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([hubRecord({ alias: "Porch \u{1F6AA}", mac: "aabbccddee04", name: "Front Door",
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([hubRecord({ alias: "Porch \u{1F6AA}", mac: "aabbccddee04", name: "Front Door",
     unique_id: "porch" })]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
@@ -794,7 +802,7 @@ test("a device is minted under the custom name the user set where HomeKit can ca
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([ hubRecord({ alias: "Front Door", mac: "aabbccddee04", unique_id: "front" }),
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([ hubRecord({ alias: "Front Door", mac: "aabbccddee04", unique_id: "front" }),
     hubRecord({ alias: "Back Door", mac: "aabbccddee05", unique_id: "back" }) ]) });
 
   /* Each custom name is stored at its device's own scope under the controller's identity, the scopes a constructed device reads the option at, so the mint reads
@@ -843,7 +851,7 @@ test("a departure with the delay on removes the accessory only once its whole de
 
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   // An accessory naming hardware the topology does not carry, so membership can never account for it and the delay is the only thing standing between it and removal.
   const departed = accessory("AABBCCDDEE99", { controller: CONTROLLER_MAC, id: "AABBCCDDEE99", mac: "AABBCCDDEE99" });
 
@@ -869,7 +877,7 @@ test("a device that returns during its delay keeps its accessory and leaves noth
 
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   const returning = accessory("AABBCCDDEE99", { controller: CONTROLLER_MAC, id: "AABBCCDDEE99", mac: "AABBCCDDEE99" });
 
   harness.restore(returning);
@@ -878,7 +886,7 @@ test("a device that returns during its delay keeps its accessory and leaves noth
   /* The hardware turns up while the timer runs, which is the whole reason the delay exists. The fire path re-asks membership rather than trusting what it read when
    * it armed, so an implementation that captured the answer at arming time removes this accessory and fails here.
    */
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([ ...enterpriseDevices(), returnedHubRecord() ]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([ ...enterpriseDevices(), returnedHubRecord() ]) });
 
   harness.clock.advance(DEVICE_REMOVAL_DELAY_MS);
 
@@ -893,7 +901,7 @@ test("a second departure raised during the delay neither restarts the wait nor r
 
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   const departed = accessory("AABBCCDDEE99", { controller: CONTROLLER_MAC, id: "AABBCCDDEE99", mac: "AABBCCDDEE99" });
 
   harness.restore(departed);
@@ -919,7 +927,7 @@ test("an adoption during the delay clears the removal armed against its accessor
 
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   const adopted = accessory("AABBCCDDEE01", { controller: CONTROLLER_MAC, id: "AABBCCDDEE01", mac: "AABBCCDDEE01" });
 
   harness.restore(adopted);
@@ -947,7 +955,7 @@ test("the plugin's shutdown drains every pending removal without acting on any o
 
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   /* Two accessories, because the drain has to reach every entry rather than one: a teardown that dropped a single timer would pass with one pending and leave the
    * other to fire against a controller that is already gone.
    */
@@ -970,26 +978,21 @@ test("the plugin's shutdown drains every pending removal without acting on any o
   assert.deepEqual(harness.unregistered, [], "no deferred removal may survive the controller it belonged to");
 });
 
-test("a device leaving controller state lands in the removal half of the membership delta", () => {
+test("a device leaving controller state leaves the membership the reconcile takes its removals from", () => {
 
   const store = createStateStore({});
-  const selector = createMembershipIdsSelector();
+  const selector = createMembershipSelector();
   const present = { capabilities: ["is_hub"], device_type: "UAH", is_managed: true, mac: "aabbccddee01", name: "Hub", unique_id: "device1" };
   const other = { capabilities: ["is_hub"], device_type: "UAH", is_managed: true, mac: "aabbccddee02", name: "Other", unique_id: "device2" };
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([ present, other ]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([ present, other ]) });
 
-  const configured = [...selector(store.snapshot())];
+  assert.deepEqual(selector(store.snapshot()), [ { id: "device1", identity: "AABBCCDDEE01" }, { id: "device2", identity: "AABBCCDDEE02" } ]);
 
-  assert.deepEqual(configured, [ "device1", "device2" ]);
+  // The device is unadopted, so the next refresh no longer carries it, and its identity is the one the reconcile finds no member for.
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([other]) });
 
-  // The device is unadopted, so the next refresh no longer carries it.
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([other]) });
-
-  const { toAdd, toRemove } = membershipDelta(selector(store.snapshot()), configured);
-
-  assert.deepEqual(toAdd, []);
-  assert.deepEqual(toRemove, ["device1"], "a departed device must be the one queued for removal");
+  assert.deepEqual(selector(store.snapshot()), [{ id: "device2", identity: "AABBCCDDEE02" }], "a departed device must leave membership");
 });
 
 test("membership resolution keeps what it can project and reclaims what it cannot", () => {
@@ -998,7 +1001,7 @@ test("membership resolution keeps what it can project and reclaims what it canno
 
   const harness = stableController({ config: { mqttTopic: "unifi/access", password: "p", username: "u" }, controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   /* Three cached accessories. The plain hub and the Enterprise port are both projectable, so current membership accounts for them; the record carrying no supported
    * capability is not, so nothing accounts for its accessory and it is reclaimed. An unfiltered membership set would answer the first two identically and keep the
@@ -1026,16 +1029,16 @@ test("membership resolution keeps what it can project and reclaims what it canno
   assert.ok(!harness.accessories.includes(unsupported));
 });
 
-test("the adoption gate addresses one port of an Enterprise hub by that port's own identity", () => {
+test("the adoption gate addresses one door of an Enterprise hub by that door's own identity", () => {
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
-  const port = selectAccessPoints(store.snapshot()).find(candidate => candidate.unique_id === "entPort1");
+  const port = store.snapshot().devices.get("ent");
   const plain = store.snapshot().devices.get("plain");
 
-  assert.ok(port, "the expansion should synthesize the Enterprise hub's port");
+  assert.ok(port, "the store should hold the Enterprise hub driving one door");
   assert.ok(plain, "the store should hold the plain hub");
 
   /* The entry names the port by the qualified identity, which is the only spelling that reaches one port of a multi-door hub. The plain hub is the control: a
@@ -1059,10 +1062,10 @@ test("the discovered line names each device by the identity an option entry and 
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
-  const port = selectAccessPoints(store.snapshot()).find(candidate => candidate.unique_id === "entPort1");
+  const port = store.snapshot().devices.get("ent");
   const plain = store.snapshot().devices.get("plain");
 
   assert.ok(port);
@@ -1075,7 +1078,7 @@ test("the discovered line names each device by the identity an option entry and 
   const unaddressed = createStateStore({});
 
   // The official API names some devices by an identifier that is not address-shaped, so the record carries no hardware identity to render.
-  unaddressed.applyRefreshDocuments({ controller: null, topology: buildingTopology([
+  unaddressed.applyRefreshDocuments({ controller: null, topology: doorTopology([
     { alias: "", capabilities: ["is_hub"], device_type: "UAH", is_managed: true, name: "Unaddressed Hub", unique_id: "device1" }
   ]) });
 
@@ -1095,7 +1098,7 @@ test("a device with no name is named in a log line by its model", () => {
   const store = createStateStore({});
 
   // The wire can omit a device's name as well as send it empty, so one record carries an empty alias and name and the other carries no name at all.
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([
     plainHubRecord(),
     hubRecord({ alias: "", mac: "aabbccddee04", name: "", unique_id: "empty" }),
     { alias: "", capabilities: ["is_hub"], device_type: "UAH", is_managed: true, mac: "aabbccddee05", unique_id: "nameless" }
@@ -1141,7 +1144,7 @@ test("a connected controller qualifies its name with the host hardware's type, a
   const store = createStateStore({});
   const record = plainHubRecord();
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([record]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([record]) });
 
   /* The controller document here answers with a hardware type and a short name at once, which is what states the resolution order out loud: the hardware type is
    * what a user sees, and the short name is the fallback for a host that reports no type at all. A composition consulting them in the other order would render the
@@ -1320,7 +1323,7 @@ test("an accessory created under an earlier form of the device's identity is nev
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
   const plain = store.snapshot().devices.get("plain");
@@ -1348,7 +1351,7 @@ test("membership names a device by its identity alone, so a queued removal of an
 
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
   const earlier = accessory("aa:bb:cc:dd:ee:01", { controller: CONTROLLER_MAC, mac: "aa:bb:cc:dd:ee:01" });
 
   harness.restore(earlier);
@@ -1368,7 +1371,7 @@ test("a device the user disabled gives up the accessory under its identity, and 
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, options: ["Disable.Device.AABBCCDDEE01"], store });
   const plain = store.snapshot().devices.get("plain");
@@ -1398,7 +1401,7 @@ test("the accessory seed reads the spelling the library stores, and an update in
   const store = createStateStore({});
 
   // The spelling a live controller writes for this hub, which the library stores in its own.
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([
 
     { alias: "", capabilities: ["is_hub"], device_type: "UAH", is_managed: true, mac: "aa:bb:cc:dd:ee:04", name: "Probe", unique_id: "probe" }
   ]) });
@@ -1431,7 +1434,7 @@ test("an accessory naming hardware this controller projects is its own to remove
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
@@ -1460,7 +1463,7 @@ test("a device adopted to a constructed accessory is spared by the sweep and sta
   const store = createStateStore({});
   const record = plainHubRecord();
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([record]) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([record]) });
 
   /* The client answers a handle for this record, which is what carries the adoption past the projection lookup and on into a constructed device. Every other arm
    * leaves that handle unanswered, so this is the one place the seed reaches the accessory's own configuration.
@@ -1502,7 +1505,7 @@ test("an adoption saves the accessory it registered once, a window after its dev
   const store = createStateStore({});
   const record = plainHubRecord();
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([record]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([record]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles: new Map([[ "plain", deviceHandle(record) ]]), store });
 
@@ -1528,7 +1531,7 @@ test("the first start after an identity change retires every accessory created u
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
@@ -1587,7 +1590,7 @@ test("a disabled device's earlier accessory is retired at the first start with i
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, options: ["Disable.Device.AABBCCDDEE01"], store });
 
@@ -1615,7 +1618,7 @@ test("a controller the user disabled takes every accessory it can claim out of H
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   // The controller's own scope disables it, which is the gate that runs after connect rather than the global one before it.
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, options: ["Disable.Device." + serialForm(CONTROLLER_MAC)], store });
@@ -1647,7 +1650,7 @@ test("login reports the identity outcome its exit took", async (t) => {
 
   const running = createStateStore({});
 
-  running.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  running.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   const reporting = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store: running });
 
@@ -1679,7 +1682,7 @@ test("login reports the identity outcome its exit took", async (t) => {
   // The controller's own scope disables it after the connect, so it knows exactly who it is even though it will serve nothing.
   const turnedOff = createStateStore({});
 
-  turnedOff.applyRefreshDocuments({ controller: null, topology: buildingTopology(enterpriseDevices()) });
+  turnedOff.applyRefreshDocuments({ controller: null, topology: doorTopology(enterpriseDevices()) });
 
   const disabled = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, options: ["Disable.Device." + serialForm(CONTROLLER_MAC)],
     store: turnedOff });
@@ -2140,7 +2143,7 @@ test("an accessory under the device identity that records none is adopted rather
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology(enterpriseDevices()) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology(enterpriseDevices()) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
@@ -2169,7 +2172,7 @@ test("an orphan is named from the controller's own record whichever spelling its
   /* The record carrying no hardware identity is listed first deliberately: the walk returns on its first match, so a mac-less record placed after the matching one
    * is never visited and a fold reading its absent address would go unexercised.
    */
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([
 
     { alias: "", capabilities: ["is_hub"], device_type: "UAH", is_managed: true, name: "Unaddressed Hub", unique_id: "device0" }, ...enterpriseDevices()
   ]) });
@@ -2198,7 +2201,7 @@ test("a record whose hardware identity never arrived is admitted to nothing", ()
   const harness = stableController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
   // The official API names a device by an identifier that is not always address-shaped, and the projection leaves the hardware identity absent when it is not.
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([
 
     { alias: "", capabilities: ["is_hub"], device_type: "UAH", is_managed: true, name: "Unaddressed Hub", unique_id: "device1" }
   ]) });
@@ -3250,7 +3253,7 @@ function availabilityController(options: { connected?: boolean; connection?: unk
   const store = createStateStore({});
 
   store.applyRefreshDocuments({ controller: (options.controllerInfo === null) ? null : LONG_UP_CONTROLLER,
-    topology: buildingTopology(options.recordless ? [] : [record]) });
+    topology: doorTopology(options.recordless ? [] : [record]) });
 
   const harness = makeController({ connection: options.connection,
     controllerInfo: (options.controllerInfo === undefined) ? { host: { mac: CONTROLLER_MAC } } : options.controllerInfo,
@@ -3390,7 +3393,7 @@ test("a device removed while running states one offline, and no later session re
   await login();
   statements();
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
   await settle(DISPATCH_SETTLE_TURNS);
 
   assert.deepEqual(harness.unregistered, [accessoryUuid("AABBCCDDEE01")], "the device is removed");
@@ -3472,7 +3475,7 @@ test("a first connect over a long-up controller is stable at once, and its sweep
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
@@ -3506,7 +3509,7 @@ test("a start during a controller's reboot holds what the first list omits until
   const uptimeSeconds = 120;
 
   store.applyRefreshDocuments({ controller: { host: { mac: CONTROLLER_MAC, uptime: uptimeSeconds } } as unknown as AccessControllerConfig,
-    topology: buildingTopology([]) });
+    topology: doorTopology([]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles: new Map([[ "plain", deviceHandle(returning) ]]), store });
 
@@ -3526,7 +3529,7 @@ test("a start during a controller's reboot holds what the first list omits until
   assert.deepEqual(harness.unregistered, [], "nothing leaves on the first list's word, the accessory recording no identity included");
   assert.equal(delayLines(harness), 0, "and no delay starts on it");
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([returning]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([returning]) });
   await settle(DISPATCH_SETTLE_TURNS);
   harness.clock.advance(remainder - 1);
 
@@ -3548,7 +3551,7 @@ test("a controller reached with an API token alone serves a full window at every
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
 
   const harness = makeController({ controllerInfo: null, store });
   const orphan = accessory("AABBCCDDEE98", { controller: "1.2.3.4", id: "AABBCCDDEE98", mac: "AABBCCDDEE98" });
@@ -3597,7 +3600,7 @@ for(const { edges, isLost, label } of [
     // The adopted hub's own save window shares the timeline, so it is spent first and the removal timers below are what is left on it.
     harness.clock.advance(ACCESSORY_SAVE_WINDOW_MS);
 
-    store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+    store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
     await settle(DISPATCH_SETTLE_TURNS);
 
     assert.equal(delayLines(harness), 1, "the departure arms its removal while the controller is stable");
@@ -3682,7 +3685,7 @@ test("a device added while the gate is closed is adopted at once", async (t) => 
 
   assert.equal(harness.controller.removals.removalStable, false, "the fault has closed the gate");
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([late]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([late]) });
   await settle(DISPATCH_SETTLE_TURNS);
 
   assert.deepEqual(harness.registered, [accessoryUuid("AABBCCDDEE01")], "and the device is added regardless");
@@ -3699,12 +3702,12 @@ test("a configured device that returns during its delay stays configured, and th
   await login();
   harness.clock.advance(0);
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
   await settle(DISPATCH_SETTLE_TURNS);
 
   assert.equal(delayLines(harness), 1, "the departure arms its removal");
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([record as unknown as Record<string, unknown>]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([record as unknown as Record<string, unknown>]) });
   await settle(DISPATCH_SETTLE_TURNS);
   harness.clock.advance(DEVICE_REMOVAL_DELAY_MS);
 
@@ -3730,7 +3733,7 @@ test("a departure landing while the connection is recovering is held silently, a
   await monitor.drive("healthy", "degraded");
   await monitor.drive("degraded", "reconnecting");
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
   await settle(DISPATCH_SETTLE_TURNS);
 
   assert.deepEqual(harness.unregistered, [], "a delay of zero removes nothing while the gate is closed");
@@ -3747,14 +3750,14 @@ test("a departure landing while the connection is recovering is held silently, a
   assert.deepEqual(harness.unregistered, [accessoryUuid("AABBCCDDEE01")], "and it leaves on the sweep itself, with no delay to serve");
 });
 
-/* The sweep runs from a timer the registry fires with no catch around it. A configured device whose record cannot be read throws from the membership delta, ahead of
- * every per-item catch, so with no catch of the sweep's own the throw leaves the advance here as it would leave the timer for Homebridge's process handler.
+/* The sweep runs from a timer the registry fires with no catch around it. A configured device whose identity cannot be read throws from the membership delta, ahead
+ * of every per-item catch, so with no catch of the sweep's own the throw leaves the advance here as it would leave the timer for Homebridge's process handler.
  */
 test("a throw out of the sweep's passes is said once and goes no further", async (t) => {
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
@@ -3762,7 +3765,7 @@ test("a throw out of the sweep's passes is said once and goes no further", async
 
   await harness.controller.login();
 
-  const unreadable = { get uda(): never {
+  const unreadable = { get id(): never {
 
     throw new Error("The record cannot be read");
   } };
@@ -3778,7 +3781,7 @@ test("a throw out of the orphan pass is said once and goes no further", async (t
 
   const store = createStateStore({});
 
-  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([]) });
 
   const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, store });
 
@@ -3807,7 +3810,7 @@ test("a recovery sweep whose timer fires a millisecond short still re-derives th
   await monitor.drive("healthy", "degraded");
   await monitor.drive("degraded", "reconnecting");
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology([]) });
+  store.applyRefreshDocuments({ controller: null, topology: doorTopology([]) });
   await settle(DISPATCH_SETTLE_TURNS);
 
   monitor.connection.isHealthy = true;
@@ -3946,4 +3949,377 @@ test("a stopped controller reads unavailable though its connection reads healthy
   assert.equal(connection.isLost, false, "the connection levers have not moved");
   assert.equal(stopped.controller.isAvailable, false, "a controller whose signal has aborted is unavailable");
   assert.equal(other.controller.isAvailable, true, "and the other controller's verdict stands");
+});
+
+// A door that moves between records.
+
+// The UA Gate the rows below move between doors: its vehicle gate on port 1, its pedestrian door on port 2, each bound or not as the arm asks.
+const GATE_MAC = "AABBCCDDEE04";
+
+// The gate's record as Access places it, at the building and online, with whatever an arm layers over it.
+function gateHub(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+
+  return hubRecord({ alias: "", device_type: "UGT", display_model: "UA Gate", is_adopted: true, is_connected: true, is_online: true, location_id: ROOT_ID,
+    mac: GATE_MAC, name: "Gate", unique_id: "gate", ...overrides });
+}
+
+// The reader an arm adds beside the gate when it needs membership itself to move.
+function bystander(): Record<string, unknown> {
+
+  return readerRecord({ alias: "", unique_id: "reader1" });
+}
+
+/* The gate binding the doors an arm names: none, the vehicle gate alone, or both. A topology carrying it carries its two doors, so a binding always names a door the
+ * topology holds, and whatever else an arm places at the first door.
+ */
+function gateTopology(doors: 0 | 1 | 2, extra: Record<string, unknown>[] = []): AccessBootstrapConfig {
+
+  const ports = [ gatePort({ deviceId: "gate", doorId: "door1", name: "Driveway", port: "port1" }), gatePort({ deviceId: "gate", doorId: "door2", name: "Walkway",
+    port: "port2" }) ].slice(0, doors);
+
+  return doorsTopology([ { devices: [ gateHub({ extensions: ports }), ...extra ], id: "door1" }, { devices: [], id: "door2" } ]);
+}
+
+/* A handle reading the arm's store by unifi-access's own registry rule, for the rows about a door moving between records: its record reads through the lookup the
+ * library answers it through and reads nothing once that lookup would answer no handle, which is how the library's own handle goes dead, its door is the one door
+ * its record drives, and its record loop wakes on every move of that record until the lifetime it was handed ends.
+ */
+function storeHandle(store: ReturnType<typeof createStateStore>, id: string, view: "accessPoint" | "hub"): unknown {
+
+  const select = (state: ReturnType<typeof store.snapshot>): AccessStateDevice | undefined => handleRecord(state, id, view);
+  const read = (): AccessStateDevice | undefined => select(store.snapshot());
+
+  const handle = {
+
+    get config(): AccessStateDevice | undefined {
+
+      return read();
+    },
+    get doorId(): string {
+
+      const record = read();
+      const [scope] = (record === undefined) ? [] : [...hubDoorScopes(record, store.snapshot().doors).take(1)];
+
+      if(scope === undefined) {
+
+        throw new ReferenceError("The device no longer drives exactly one door.");
+      }
+
+      return scope.doorId;
+    },
+    doorState: undefined,
+    hubId: "gate",
+    observe: async function *(opts: { signal: AbortSignal }): AsyncGenerator {
+
+      for await(const _record of store.observe(select, opts)) {
+
+        yield handle;
+      }
+    },
+    peek: read
+  };
+
+  return handle;
+}
+
+/* Stand a controller up over the gate, logged in and settled, every handle answering by the library's rule: the gate's own and each door's. The store's controller
+ * document reads long-up unless the arm asks for an unsettled controller, and the removal delay is the default unless the arm turns it off.
+ */
+async function gateController(t: { after: (fn: () => void) => void }, options: { doors: 0 | 1 | 2; options?: string[]; restored?: AccessAccessory[];
+  unsettled?: boolean; }): Promise<{ harness: ControllerHarness; statements: (identity: string) => string[]; store: ReturnType<typeof createStateStore> }> {
+
+  const store = createStateStore({});
+
+  store.applyRefreshDocuments({ controller: options.unsettled ? null : LONG_UP_CONTROLLER, topology: gateTopology(options.doors) });
+
+  const handles = new Map([ [ "gate", storeHandle(store, "gate", "hub") ], [ "ext-port1", storeHandle(store, "ext-port1", "accessPoint") ],
+    [ "ext-port2", storeHandle(store, "ext-port2", "accessPoint") ] ]);
+  const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles, mqtt: {}, options: options.options, store });
+
+  t.after(() => harness.shutdown.abort());
+  harness.restore(...(options.restored ?? []));
+
+  await harness.controller.login();
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  // Every availability payload stated for one identity, in the order the client took them.
+  const statements = (identity: string): string[] => harness.mqtt().published.filter(({ topic }) => topic === identity + "/availability")
+    .map(({ payload }) => payload.toString());
+
+  return { harness, statements, store };
+}
+
+// The configured device standing behind an identity's accessory.
+function deviceFor(harness: ControllerHarness, identity: string): AccessDevice {
+
+  const device = harness.controller.configuredDevices.get(accessoryUuid(identity));
+
+  assert.ok(device, "the device behind " + identity + " is configured");
+
+  return device;
+}
+
+for(const delay of [ "the default removal delay", "no removal delay" ]) {
+
+  test("a door whose hub drops to one door follows it onto the hub's own record, keeping its accessory, while the door that left departs, under " + delay,
+    async (t) => {
+
+      const { harness, statements, store } = await gateController(t, { doors: 2, options: (delay === "no removal delay") ? [DELAY_OFF] : [] });
+      const vehicle = deviceFor(harness, GATE_MAC + "-PORT1");
+      const accessory = vehicle.accessory;
+
+      assert.equal(vehicle.uda.unique_id, "ext-port1", "with two doors the vehicle gate stands on its own door's record");
+
+      // Access unassigns the pedestrian door, so the gate drives one door and unifi-access answers it as the whole hub, under the hub's own record.
+      store.applyRefreshDocuments({ controller: null, topology: gateTopology(1) });
+      await settle(DISPATCH_SETTLE_TURNS);
+
+      const followed = deviceFor(harness, GATE_MAC + "-PORT1");
+
+      assert.notEqual(followed, vehicle, "the door is adopted again under its new record");
+      assert.equal(followed.accessory, accessory, "on the very accessory it had");
+      assert.equal(followed.uda.unique_id, "gate", "standing on the hub's own record");
+      assert.equal(followed.isAvailable, true, "through a handle that answers");
+      assert.equal(vehicle.signal.aborted, true, "and the instance it left is cleaned up");
+      assert.equal(statements(GATE_MAC + "-PORT1").at(-1), "online", "so the door's availability ends online");
+      assert.ok(!harness.unregistered.includes(accessoryUuid(GATE_MAC + "-PORT1")), "and its accessory never leaves HomeKit");
+
+      // The record the old instance stood on moving again wakes nothing of it, so no stale loop states the door offline over the instance that replaced it.
+      store.applyRefreshDocuments({ controller: null, topology: gateTopology(1, [bystander()]) });
+      await settle(DISPATCH_SETTLE_TURNS);
+
+      assert.equal(statements(GATE_MAC + "-PORT1").at(-1), "online");
+
+      // The pedestrian door's accessory departs, at once with no delay and once the delay is served otherwise.
+      harness.clock.advance(DEVICE_REMOVAL_DELAY_MS);
+
+      assert.deepEqual(harness.unregistered, [accessoryUuid(GATE_MAC + "-PORT2")]);
+    });
+
+  test("doors going from two to one and back keep the door that stayed on its accessory, and the door that came back under its own identity, under " + delay,
+    async (t) => {
+
+      const { harness, store } = await gateController(t, { doors: 2, options: (delay === "no removal delay") ? [DELAY_OFF] : [] });
+      const pedestrian = harness.accessories.find(candidate => candidate.UUID === accessoryUuid(GATE_MAC + "-PORT2"));
+
+      store.applyRefreshDocuments({ controller: null, topology: gateTopology(1) });
+      await settle(DISPATCH_SETTLE_TURNS);
+
+      // Back to two doors inside the delay, which the pedestrian door's pending removal is still serving where one applies.
+      harness.clock.advance(DEVICE_REMOVAL_DELAY_MS / 2);
+      store.applyRefreshDocuments({ controller: null, topology: gateTopology(2) });
+      await settle(DISPATCH_SETTLE_TURNS);
+      harness.clock.advance(DEVICE_REMOVAL_DELAY_MS);
+
+      const vehicle = deviceFor(harness, GATE_MAC + "-PORT1");
+      const walkway = deviceFor(harness, GATE_MAC + "-PORT2");
+
+      assert.equal(vehicle.uda.unique_id, "ext-port1", "the vehicle gate follows its door back onto the door's own record");
+      assert.equal(vehicle.isAvailable, true);
+      assert.equal(walkway.isAvailable, true, "and the pedestrian door answers again");
+      assert.ok(!harness.unregistered.includes(accessoryUuid(GATE_MAC + "-PORT1")), "the door that stayed never leaves HomeKit");
+
+      if(delay === "no removal delay") {
+
+        // With no delay to serve, the door that left was removed at once and returns as an accessory of its own, under the identity it always had.
+        assert.deepEqual(harness.unregistered, [accessoryUuid(GATE_MAC + "-PORT2")]);
+        assert.notEqual(walkway.accessory, pedestrian);
+      } else {
+
+        // The removal re-checks membership when it fires and finds the door claimed again, so its accessory stays.
+        assert.deepEqual(harness.unregistered, []);
+        assert.equal(walkway.accessory, pedestrian);
+      }
+    });
+}
+
+test("a door follows its record while the controller is still settling, though nothing departs until it settles", async (t) => {
+
+  const { harness, store } = await gateController(t, { doors: 2, unsettled: true });
+  const vehicle = deviceFor(harness, GATE_MAC + "-PORT1");
+
+  assert.equal(harness.controller.removals.removalStable, false, "the controller has not settled");
+
+  store.applyRefreshDocuments({ controller: null, topology: gateTopology(1) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  const followed = deviceFor(harness, GATE_MAC + "-PORT1");
+
+  assert.notEqual(followed, vehicle, "the follow runs with the additions, ahead of the stability gate");
+  assert.equal(followed.accessory, vehicle.accessory);
+  assert.equal(followed.isAvailable, true);
+  assert.deepEqual(harness.unregistered, [], "and the door that left is not marked while the controller settles");
+});
+
+test("a record that comes to stand for another door adds that door's accessory, and the door it stood for departs though its record is still a member",
+  async (t) => {
+
+    const { harness, store } = await gateController(t, { doors: 1 });
+
+    assert.equal(deviceFor(harness, GATE_MAC + "-PORT1").uda.unique_id, "gate", "the gate driving one door stands on its own record");
+
+    // Access moves the gate's one door to port 2, so the gate's own record comes to compose the pedestrian door's identity.
+    store.applyRefreshDocuments({ controller: null, topology: doorsTopology([ { devices: [gateHub({ extensions: [gatePort({ deviceId: "gate", doorId: "door2",
+      name: "Walkway", port: "port2" })] })], id: "door1" }, { devices: [], id: "door2" } ]) });
+    await settle(DISPATCH_SETTLE_TURNS);
+    harness.clock.advance(DEVICE_REMOVAL_DELAY_MS);
+
+    assert.equal(deviceFor(harness, GATE_MAC + "-PORT2").uda.unique_id, "gate", "the door the record comes to stand for is added on that record");
+    assert.deepEqual(harness.unregistered, [accessoryUuid(GATE_MAC + "-PORT1")], "and the door it stood for departs, because removal reads the identity");
+  });
+
+test("a door two records name stays on the record it stands on until that record leaves membership, and then follows the other", async (t) => {
+
+  // Two records composing one identity, as a hub the controller lists under a second record while it still lists the first.
+  const twin = (id: string): Record<string, unknown> => hubRecord({ alias: "", is_adopted: true, is_connected: true, is_online: true, mac: "AABBCCDDEE05",
+    name: "Front", unique_id: id });
+  const topology = (devices: Record<string, unknown>[]): AccessBootstrapConfig => doorsTopology([{ devices, id: "door1" }]);
+  const store = createStateStore({});
+
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: topology([ twin("hub-a"), twin("hub-b") ]) });
+
+  const handles = new Map([ [ "hub-a", storeHandle(store, "hub-a", "hub") ], [ "hub-b", storeHandle(store, "hub-b", "hub") ] ]);
+  const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles, mqtt: {}, store });
+
+  t.after(() => harness.shutdown.abort());
+
+  await harness.controller.login();
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  const held = deviceFor(harness, "AABBCCDDEE05");
+
+  // The device stands on the record it was adopted on rather than trading its accessory between the two at every wake.
+  assert.equal(held.uda.unique_id, "hub-a", "the seed adopts the first record and leaves the second alone");
+
+  store.applyRefreshDocuments({ controller: null, topology: topology([ twin("hub-a"), twin("hub-b"), bystander() ]) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.equal(deviceFor(harness, "AABBCCDDEE05"), held, "a membership wake leaves it where it stands");
+
+  // Its own record leaving membership is what lets it follow the other, on the very accessory it had.
+  store.applyRefreshDocuments({ controller: null, topology: topology([twin("hub-b")]) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  const followed = deviceFor(harness, "AABBCCDDEE05");
+
+  assert.notEqual(followed, held, "the device is adopted again under the record that remains");
+  assert.equal(followed.uda.unique_id, "hub-b");
+  assert.equal(followed.accessory, held.accessory);
+  assert.equal(held.signal.aborted, true, "and the instance it left is cleaned up");
+});
+
+test("a gate's doors are minted as accessories of their own, and the whole gate's accessory departs named by the gate it was minted for", async (t) => {
+
+  const whole = accessory(GATE_MAC, { controller: CONTROLLER_MAC, id: GATE_MAC, mac: GATE_MAC }, "Gate");
+  const { harness } = await gateController(t, { doors: 2, restored: [whole] });
+
+  // Neither door seeds the identity the whole gate's accessory carries, so both are minted new beside it.
+  assert.deepEqual([...harness.registered].sort(), [ accessoryUuid(GATE_MAC + "-PORT1"), accessoryUuid(GATE_MAC + "-PORT2") ].sort());
+  assert.ok(!harness.controller.configuredDevices.has(whole.UUID), "the whole gate's accessory is adopted by neither door");
+
+  // The first sweep finds it unclaimed and arms its departure, which then serves the delay.
+  harness.clock.advance(0);
+  harness.clock.advance(DEVICE_REMOVAL_DELAY_MS);
+
+  assert.deepEqual(harness.unregistered, [whole.UUID], "it takes the departure path");
+  assert.ok(harness.logged.includes("Test Controller: Gate [UA Gate]: Removing UA Gate from HomeKit."), "named by the record its identity is composed from");
+});
+
+test("an orphaned door's accessory is named by its own identity, never by its hub", async (t) => {
+
+  const orphan = accessory(GATE_MAC + "-PORT2", { controller: CONTROLLER_MAC, id: GATE_MAC + "-PORT2", mac: GATE_MAC }, "Walkway");
+  const { harness } = await gateController(t, { doors: 1, options: [DELAY_OFF], restored: [orphan] });
+
+  harness.clock.advance(0);
+
+  // The door's record has gone, and its hub's record composes another identity, so the line falls back to the accessory's own name.
+  assert.deepEqual(harness.unregistered, [orphan.UUID]);
+  assert.ok(harness.logged.includes("Test Controller: Walkway: Removing device from HomeKit."), "the line names the door, not its hub");
+});
+
+// The lines the controller says for a hub it leaves out of HomeKit.
+const NO_DOOR_LINE = "Test Controller: Gate [UA Gate]: This hub is not added to HomeKit because UniFi Access assigns it no door.";
+const CREDENTIALS_LINE = "Test Controller: Gate [UA Gate]: This hub is not added to HomeKit because its doors can be seen only with a username and password " +
+  "configured for this controller.";
+
+test("a hub Access assigns no door is said once, at the seed and at each wake that takes its doors away, and again only once it has driven a door", async (t) => {
+
+  const { harness, store } = await gateController(t, { doors: 0 });
+  const said = (): number => harness.logged.filter(line => line === NO_DOOR_LINE).length;
+
+  assert.equal(said(), 1, "the seed reconcile says it");
+  assert.equal(harness.controller.configuredDevices.size, 0, "and nothing is added to HomeKit for it");
+
+  // A membership wake that leaves the hub without a door says nothing more.
+  store.applyRefreshDocuments({ controller: null, topology: gateTopology(0, [bystander()]) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.equal(said(), 1, "a hub still without a door is not said again");
+
+  // Driving two doors re-arms the line, and losing them says it again at the wake that takes them away.
+  store.applyRefreshDocuments({ controller: null, topology: gateTopology(2) });
+  await settle(DISPATCH_SETTLE_TURNS);
+  store.applyRefreshDocuments({ controller: null, topology: gateTopology(0) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.equal(said(), 2, "a hub that drove doors and lost them is said afresh");
+
+  // Driving one door re-arms it the same way.
+  store.applyRefreshDocuments({ controller: null, topology: gateTopology(1) });
+  await settle(DISPATCH_SETTLE_TURNS);
+  store.applyRefreshDocuments({ controller: null, topology: gateTopology(0) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.equal(said(), 3);
+  assert.ok(!harness.logged.includes(CREDENTIALS_LINE), "and a hub in a topology is never sent for credentials");
+});
+
+test("a hub adopted mid-run with no door is said at the next membership wake", async (t) => {
+
+  const store = createStateStore({});
+  const plain = plainHubRecord();
+
+  store.applyRefreshDocuments({ controller: LONG_UP_CONTROLLER, topology: doorTopology([plain]) });
+
+  const harness = makeController({ controllerInfo: { host: { mac: CONTROLLER_MAC } }, handles: new Map([[ "plain", deviceHandle(plain) ]]), store });
+
+  t.after(() => harness.shutdown.abort());
+
+  await harness.controller.login();
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  // The gate arriving with no door changes no member, so nothing wakes for it.
+  store.applyRefreshDocuments({ controller: null, topology: doorsTopology([ { devices: [plain], id: "door1" }, { devices: [gateHub()], id: "door2" } ]) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.ok(!harness.logged.includes(NO_DOOR_LINE), "a hub that moves no member is not said at once");
+
+  // The next change to membership is the wake that says it.
+  store.applyRefreshDocuments({ controller: null, topology: doorsTopology([ { devices: [ plain, bystander() ], id: "door1" }, { devices: [gateHub()],
+    id: "door2" } ]) });
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.equal(harness.logged.filter(line => line === NO_DOOR_LINE).length, 1);
+});
+
+test("a multi-door hub reached through an API token alone is said once to need a username and password, wherever it is placed", async (t) => {
+
+  const store = createStateStore({});
+
+  // A census carries no port bindings, so a gate placed at a door is still a hub whose doors this connection cannot address.
+  store.applyCensus({
+
+    devices: [ gateHub({ location_id: "door1" }) as AccessStateDevice, hubRecord({ alias: "", location_id: "door1" }) ],
+    doorStates: [],
+    doors: [{ full_name: "Door door1", location_type: "door", name: "Door door1", unique_id: "door1", up_id: "floor1" }]
+  });
+
+  const harness = makeController({ controllerInfo: null, store });
+
+  t.after(() => harness.shutdown.abort());
+
+  await harness.controller.login();
+  await settle(DISPATCH_SETTLE_TURNS);
+
+  assert.deepEqual(harness.logged.filter(line => line.includes("not added to HomeKit")), [CREDENTIALS_LINE]);
 });

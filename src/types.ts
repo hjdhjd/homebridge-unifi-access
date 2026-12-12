@@ -40,13 +40,9 @@ export const AccessReservedNames = {
 
   // Manage our contact sensor types.
   CONTACT_DPS: "ContactSensor.DPS",
-  CONTACT_DPS_SIDE: "ContactSensor.DPS.Side",
   CONTACT_REL: "ContactSensor.REL",
   CONTACT_REN: "ContactSensor.REN",
   CONTACT_REX: "ContactSensor.REX",
-
-  // Manage our door/lock types.
-  LOCK_DOOR_SIDE: "Lock.Door.Side",
 
   // Manage our switch types.
   SWITCH_ACCESSMETHOD_FACE: "AccessMethod.Face",
@@ -57,7 +53,6 @@ export const AccessReservedNames = {
   SWITCH_ACCESSMETHOD_QR: "AccessMethod.QR",
   SWITCH_ACCESSMETHOD_TOUCHPASS: "AccessMethod.TouchPass",
   SWITCH_DOORBELL_TRIGGER: "DoorbellTrigger",
-  SWITCH_LOCK_DOOR_SIDE_TRIGGER: "Switch.Lock.Door.Side.Trigger",
   SWITCH_LOCK_TRIGGER: "LockTrigger"
 } as const;
 

@@ -50,11 +50,12 @@ const CONNECTION_CHECK_DEADLINE = 30;
 
 /* What a controller's details panel says when this session reached it with an API token alone. Such a controller's devices are projected into HomeKit already -
  * the official API lists them and the runtime adopts them - so what credentials add is the controller's own information document, which is the source of the
- * facts this panel renders about the console itself and of an Enterprise hub's port topology. That is what this line tells the user, with the connection editor
- * sitting directly beneath it.
+ * facts this panel renders about the console itself and of the doors a multi-door hub drives, without which none of that hub's doors can join HomeKit. That is
+ * what this line tells the user, with the connection editor sitting directly beneath it.
  */
 const TOKEN_ONLY_NOTICE = "These devices are listed through this controller's API token and are in HomeKit already. Adding a local user's username and password " +
-  "lets the plugin read the controller's own document as well: its name and uptime on this panel, and an Access Enterprise hub's ports.";
+  "lets the plugin read the controller's own document as well: its name and uptime on this panel, and the doors of a UA Gate, UA Retrofit Hub or Access " +
+  "Enterprise hub, which join HomeKit only then.";
 
 /* The configuration interpreters that need the served catalog, built over the framework's own page-lifetime read of it. A save and a removal reach them through
  * here rather than holding an instance, so a removal that happens long after the load-time wiring builds against the same catalog the boot read: the accessor
@@ -290,8 +291,9 @@ const sidebarGroupRank = (group) => {
  * records and nothing on the page, which is what lets both writers of the kept controller answers run it: the device view's own fetch, and a save re-seeding from
  * the answer its validation just received. One helper is what keeps those two from processing the same list into two different shapes.
  *
- * The serial number is not computed here. It arrives already decorated by the UI server, which reaches the plugin's own policy module for the Enterprise port suffix
- * that tells one port of a multi-door hub from its siblings...knowledge the browser has no way to derive for itself.
+ * The serial number is not computed here. It arrives already decorated by the UI server, which reaches the plugin's own policy module for the port suffix that
+ * tells one door of a multi-door hub from its siblings...knowledge the browser has no way to derive for itself. The hardware model every option is scoped on
+ * arrives the same way, stamped from the device's hardware type.
  *
  * The visibility rule below reduces the sidebar to the hardware this plugin actually projects into HomeKit. A device whose model is not among the models the
  * supported devices report is put in the hidden group rather than dropped, so the framework still holds a complete list while the sidebar shows only what a user can
@@ -299,19 +301,17 @@ const sidebarGroupRank = (group) => {
  */
 const processDeviceList = ({ address, devices }) => {
 
-  // An Enterprise hub is listed as its ports, and unifi-access spells each port's display model as the hub's with that port's name appended, which names a port
-  // rather than a hardware model. A port is keyed by its model field instead, which carries the hub's own model and is the same on every port of that hub.
-  const modelKeys = [...new Set(
-    devices.filter(device => ["controller"].includes(device.display_model) || device.capabilities.includes("is_hub") || device.capabilities.includes("is_reader"))
-      .map(device => (device.device_type === "UAH-Ent") ? device.model : device.display_model))];
+  // A device is keyed by the hardware model the UI server stamps on it, because unifi-access spells a door's display model as its hub's with that door's port
+  // appended, which names a port rather than a hardware model. The controller carries no hardware model, so it is keyed by its own sentinel.
+  const hardwareKey = (device) => isController(device) ? device.display_model : device.hardwareModel;
+  const modelKeys = [...new Set(devices.filter(device => isController(device) || device.capabilities.includes("is_hub") || device.capabilities.includes("is_reader"))
+    .map(hardwareKey))];
 
   for(const device of devices) {
 
     device.name ??= device.alias ?? device.display_model;
 
-    const model = (device.device_type === "UAH-Ent") ? device.model : device.display_model;
-
-    if(!modelKeys.includes(model)) {
+    if(!modelKeys.includes(hardwareKey(device))) {
 
       device.sidebarGroup = "hidden";
     }
@@ -541,15 +541,16 @@ const repaintDeviceLinks = () => {
   }
 };
 
-// Only show feature options that are valid for the capabilities of this device. Every read of the metadata channel is guarded at each step: the channel itself and
-// both of its members are optional, so an entry that declares no scope at all reaches these tests as a chain of absent values rather than a throw.
+// Only show feature options that are valid for the capabilities and the hardware model of this device. Every read of the metadata channel is guarded at each step:
+// the channel itself and both of its members are optional, so an entry that declares no scope at all reaches these tests as a chain of absent values rather than a
+// throw.
 const validOption = (device, option) => {
 
   // Every option shows at the global and controller level, because an entry set at either applies to every device beneath it that sets none of its own; only a
   // device's own view is filtered to what that device can use.
   if(device && (device.display_model !== "controller") && (
     (option.meta?.hasCapability && (!device.capabilities || !option.meta.hasCapability.some(x => device.capabilities.includes(x)))) ||
-    (option.meta?.modelKey && !option.meta.modelKey.includes("all") && !option.meta.modelKey.includes(device.display_model)))) {
+    (option.meta?.modelKey && !option.meta.modelKey.includes("all") && !option.meta.modelKey.includes(device.hardwareModel)))) {
 
     return false;
   }
@@ -566,7 +567,7 @@ const validOptionCategory = (device, category) => {
     return true;
   }
 
-  if(category.meta?.modelKey && !category.meta.modelKey.some(model => [ "all", device.display_model ].includes(model))) {
+  if(category.meta?.modelKey && !category.meta.modelKey.some(model => [ "all", device.hardwareModel ].includes(model))) {
 
     return false;
   }

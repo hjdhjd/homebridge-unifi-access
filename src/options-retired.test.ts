@@ -76,7 +76,7 @@ describe("the families", () => {
   test("each retired switch turned off alone leaves exactly its own member out of its list", () => {
 
     for(const [ option, list, value ] of [ [ "Hub.DPS", "Hub.Sensors", "DPS" ], [ "Hub.REL", "Hub.Sensors", "REL" ], [ "Hub.REN", "Hub.Sensors", "REN" ],
-      [ "Hub.REX", "Hub.Sensors", "REX" ], [ "Hub.SideDoor.DPS", "Hub.Sensors", "SideDoorDPS" ], [ "Log.Doorbell", "Log.Events", "Doorbell" ],
+      [ "Hub.REX", "Hub.Sensors", "REX" ], [ "Log.Doorbell", "Log.Events", "Doorbell" ],
       [ "Log.DPS", "Log.Events", "DPS" ], [ "Log.Lock", "Log.Events", "Lock" ], [ "Log.REL", "Log.Events", "REL" ], [ "Log.REN", "Log.Events", "REN" ],
       [ "Log.REX", "Log.Events", "REX" ] ] as const) {
 
@@ -111,7 +111,7 @@ describe("the boot view", () => {
     const options = [ "", "NotAnAction.Hub.DPS", "Enable", "Enable.Some.Option.Nobody.Declares", "Enable.Mqtt.Topic." + CONTROLLER_MAC + ".unifi" ];
 
     assert.deepEqual(translateRetiredOptions(options).configuredOptions, options, "the whole array survives untouched");
-    assert.deepEqual(translateRetiredOptions([ ...options, "Disable.Hub.DPS" ]).configuredOptions, [ ...options, "Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS" ],
+    assert.deepEqual(translateRetiredOptions([ ...options, "Disable.Hub.DPS" ]).configuredOptions, [ ...options, "Enable.Hub.Sensors=REL,REN,REX" ],
       "and beside a retired entry every one of them keeps its place, with the composition after them");
   });
 
@@ -121,16 +121,19 @@ describe("the boot view", () => {
 
     const translation = translateRetiredOptions(["Disable.Hub.DPS"]);
 
-    assert.deepEqual(translation.configuredOptions, ["Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS"], "the retired entry is replaced by the list of the rest");
+    assert.deepEqual(translation.configuredOptions, ["Enable.Hub.Sensors=REL,REN,REX"], "the retired entry is replaced by the list of the rest");
     assert.deepEqual(overlaid(translation), ["Hub.Sensors"], "the sensor family is overlaid");
     assert.deepEqual(translation.translated, ["Disable.Hub.DPS"], "the original entry is named for the startup line");
   });
 
-  // A switch whose own name begins with another catalog option's is still read as the switch it is.
-  test("the side door's sensor composes onto the sensor list", () => {
+  // A UA Gate's second door is a hub of its own with its own position sensor, so the switch that reached it through the first door belongs to no family and is left
+  // as it was written, translating nothing.
+  test("the whole gate's second-door sensor switch is no member of the sensor list", () => {
 
-    assert.deepEqual(translateRetiredOptions(["Disable.Hub.SideDoor.DPS"]).configuredOptions, ["Enable.Hub.Sensors=DPS,REL,REN,REX"],
-      "the side door's switch is a member of the sensor family, not a scope of the side door option");
+    const translation = translateRetiredOptions(["Disable.Hub.SideDoor.DPS"]);
+
+    assert.deepEqual(translation.configuredOptions, ["Disable.Hub.SideDoor.DPS"], "the entry passes through as it was written");
+    assert.deepEqual(translation.translated, [], "and nothing is named as translated");
   });
 
   // A scope spelled in lower case is the same scope, since an identifier matches without regard to case, and its composition is written in the spelling it first
@@ -171,7 +174,7 @@ describe("the boot view", () => {
   // Every member turned off at a scope is the empty selection, which the plain scoped Disable states exactly.
   test("every member off at a scope composes the plain Disable", () => {
 
-    const translation = translateRetiredOptions([ "DPS", "REL", "REN", "REX", "SideDoor.DPS" ].map((member) => "Disable.Hub." + member + "." + DEVICE_MAC));
+    const translation = translateRetiredOptions([ "DPS", "REL", "REN", "REX" ].map((member) => "Disable.Hub." + member + "." + DEVICE_MAC));
 
     assert.deepEqual(translation.configuredOptions, ["Disable.Hub.Sensors." + DEVICE_MAC], "no sensor survives at the device, which the plain Disable states");
     assert.deepEqual(selects(translation.configuredOptions, "Hub.Sensors", DEVICE_MAC), [], "and the device reads no sensor at all");
@@ -198,8 +201,8 @@ describe("the overlay", () => {
     assert.deepEqual(translation.selection({ controller: CONTROLLER_MAC, device: DEVICE_MAC, domain: SENSORS, option: "Hub.Sensors" }), SENSORS,
       "the device's own re-enable outranks its controller's disable");
     assert.deepEqual(translation.selection({ controller: CONTROLLER_MAC, device: SIBLING_DEVICE_MAC, domain: SENSORS, option: "Hub.Sensors" }),
-      [ "REL", "REN", "REX", "SideDoorDPS" ], "a sibling beneath the same controller reads the controller's composition");
-    assert.deepEqual(translation.configuredOptions, ["Enable.Hub.Sensors." + CONTROLLER_MAC + "=REL,REN,REX,SideDoorDPS"],
+      [ "REL", "REN", "REX" ], "a sibling beneath the same controller reads the controller's composition");
+    assert.deepEqual(translation.configuredOptions, ["Enable.Hub.Sensors." + CONTROLLER_MAC + "=REL,REN,REX"],
       "while the boot view states nothing for the device, which is why the overlay answers ahead of the engine");
   });
 
@@ -232,9 +235,9 @@ describe("the durable migration", () => {
 
     const migration = migrateRetiredOptions({ configuredOptions: ["Disable.Hub.DPS"] });
 
-    assert.deepEqual(migration.configuredOptions, ["Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS"],
+    assert.deepEqual(migration.configuredOptions, ["Enable.Hub.Sensors=REL,REN,REX"],
       "one member's switch turned off composes the family's list carrying every other member");
-    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors"), [ "REL", "REN", "REX", "SideDoorDPS" ],
+    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors"), [ "REL", "REN", "REX" ],
       "and the composed list resolves to exactly those members");
     assert.deepEqual(selects(migration.configuredOptions, "Log.Events"), EVENTS, "while the family nothing was configured for composes nothing and still reads whole");
   });
@@ -256,7 +259,7 @@ describe("the durable migration", () => {
     assert.ok(migration.configuredOptions.includes("Enable.Hub.Sensors." + DEVICE_MAC + "=" + ALL_CHOICES),
       "a scope whose composition is every member stores the all-members form the catalog registers, rather than restating the whole list");
     assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors", DEVICE_MAC), SENSORS, "so the device keeps the sensor the global entry took away");
-    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors"), [ "REL", "REN", "REX", "SideDoorDPS" ], "while every other hub reads the global composition");
+    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors"), [ "REL", "REN", "REX" ], "while every other hub reads the global composition");
   });
 
   test("a retired entry is read and dropped in any spelling the grammar accepts", () => {
@@ -265,7 +268,7 @@ describe("the durable migration", () => {
     // text, so it is dropped by the same reading that composed from it.
     const migration = migrateRetiredOptions({ configuredOptions: [("Disable.Hub.REX." + CONTROLLER_MAC).toLowerCase()], controllers: TOPOLOGY });
 
-    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors", CONTROLLER_MAC), [ "DPS", "REL", "REN", "SideDoorDPS" ],
+    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors", CONTROLLER_MAC), [ "DPS", "REL", "REN" ],
       "the entry is read at the scope it names");
 
     for(const entry of migration.configuredOptions) {
@@ -278,18 +281,13 @@ describe("the durable migration", () => {
 
     const migration = migrateRetiredOptions({ configuredOptions: [ "Disable.Hub.DPS", "Disable.Hub.DPS." + DEVICE_MAC ], controllers: TOPOLOGY });
 
-    assert.deepEqual(migration.configuredOptions, ["Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS"],
+    assert.deepEqual(migration.configuredOptions, ["Enable.Hub.Sensors=REL,REN,REX"],
       "the scoped entry composes the same members the global one does, so emitting a scoped list would churn the file for nothing");
-    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors", DEVICE_MAC), [ "REL", "REN", "REX", "SideDoorDPS" ],
+    assert.deepEqual(selects(migration.configuredOptions, "Hub.Sensors", DEVICE_MAC), [ "REL", "REN", "REX" ],
       "and the device still reads what it read before");
   });
 
-  test("the side door's sensor and the doorbell category compose onto their own families", () => {
-
-    const sensors = migrateRetiredOptions({ configuredOptions: ["Disable.Hub.SideDoor.DPS"] });
-
-    assert.deepEqual(selects(sensors.configuredOptions, "Hub.Sensors"), [ "DPS", "REL", "REN", "REX" ],
-      "a name whose own prefix is another catalog option is still read as the option it is");
+  test("the doorbell category composes onto its own family", () => {
 
     const events = migrateRetiredOptions({ configuredOptions: ["Disable.Log.Doorbell"] });
 
@@ -334,12 +332,12 @@ describe("the durable migration", () => {
     const engine = engineOn(migration.configuredOptions);
 
     assert.equal(migration.remaining, false, "every scope was placed, so nothing is left for a later pass");
-    assert.deepEqual(migration.configuredOptions, [ "Enable.Hub.Sensors." + CONTROLLER_MAC + "=REL,REN,REX,SideDoorDPS",
+    assert.deepEqual(migration.configuredOptions, [ "Enable.Hub.Sensors." + CONTROLLER_MAC + "=REL,REN,REX",
       "Enable.Hub.Sensors." + DEVICE_MAC + "=" + ALL_CHOICES ], "the controller states its own list and the device states every member");
     assert.deepEqual(engine.valueList({ controller: CONTROLLER_MAC, defaultWhenUnset: true, device: DEVICE_MAC, domain: SENSORS, option: "Hub.Sensors" }), SENSORS,
       "so the device keeps the sensor its controller turned off");
     assert.deepEqual(engine.valueList({ controller: CONTROLLER_MAC, defaultWhenUnset: true, device: SIBLING_DEVICE_MAC, domain: SENSORS, option: "Hub.Sensors" }),
-      [ "REL", "REN", "REX", "SideDoorDPS" ], "while a sibling beneath the same controller reads the controller's list");
+      [ "REL", "REN", "REX" ], "while a sibling beneath the same controller reads the controller's list");
 
     // The same configuration without topology composes the device's scope against the global level alone, which is the approximation this pass exists to replace.
     assert.equal(migrateRetiredOptions({ configuredOptions: options }).remaining, true, "without topology the family waits rather than writing the approximation");
@@ -353,7 +351,7 @@ describe("the durable migration", () => {
       controllers: [{ devices: [DEVICE_MAC], id: ADDRESS_IDENTITY }] });
 
     assert.equal(migration.remaining, false, "the address identity placed the controller's scope and the device's");
-    assert.deepEqual(migration.configuredOptions, [ "Enable.Hub.Sensors." + ADDRESS_IDENTITY + "=REL,REN,REX,SideDoorDPS",
+    assert.deepEqual(migration.configuredOptions, [ "Enable.Hub.Sensors." + ADDRESS_IDENTITY + "=REL,REN,REX",
       "Enable.Hub.Sensors." + DEVICE_MAC + "=" + ALL_CHOICES ], "the controller and the device beneath it compose exactly");
   });
 
@@ -363,7 +361,7 @@ describe("the durable migration", () => {
     const options = [ "Disable.Hub.DPS", "Disable.Log.Lock.EEFF00112233" ];
     const migration = migrateRetiredOptions({ configuredOptions: options, controllers: TOPOLOGY });
 
-    assert.deepEqual(migration.configuredOptions, [ "Disable.Log.Lock.EEFF00112233", "Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS" ],
+    assert.deepEqual(migration.configuredOptions, [ "Disable.Log.Lock.EEFF00112233", "Enable.Hub.Sensors=REL,REN,REX" ],
       "the placeable family is rewritten and the unplaceable one stands exactly as written");
     assert.equal(migration.remaining, true, "the unplaceable family is reported so a later pass can finish it");
   });
@@ -379,7 +377,7 @@ describe("the migration envelope", () => {
 
     const composed = composeMigrationPatch({ migratePatch: null, platformOptions: ["Disable.Hub.DPS"] });
 
-    assert.deepEqual(composed.patch, { options: ["Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS"] }, "the translation alone is worth a write");
+    assert.deepEqual(composed.patch, { options: ["Enable.Hub.Sensors=REL,REN,REX"] }, "the translation alone is worth a write");
   });
 
   /* A controllers-only patch is a live shape: the controller migration can rebuild the controllers array while carrying no options key at all. What selects the
@@ -390,7 +388,7 @@ describe("the migration envelope", () => {
 
     const composed = composeMigrationPatch({ migratePatch: { controllers: [{ address: ADDRESS }] }, platformOptions: ["Disable.Hub.DPS"] });
 
-    assert.deepEqual(composed.patch, { controllers: [{ address: ADDRESS }], options: ["Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS"] },
+    assert.deepEqual(composed.patch, { controllers: [{ address: ADDRESS }], options: ["Enable.Hub.Sensors=REL,REN,REX"] },
       "the controllers rewrite and the translated options share one patch");
   });
 
@@ -403,7 +401,7 @@ describe("the migration envelope", () => {
     const composed = composeMigrationPatch({ migratePatch: { options: [ "Enable.Mqtt.Topic." + CONTROLLER_MAC + "=unifi/gate", "Disable.Hub.DPS" ] },
       platformOptions: [ "Enable.Mqtt.Topic." + ADDRESS_IDENTITY + "=unifi/gate", "Disable.Hub.DPS" ] });
 
-    assert.deepEqual(composed.patch, { options: [ "Enable.Mqtt.Topic." + CONTROLLER_MAC + "=unifi/gate", "Enable.Hub.Sensors=REL,REN,REX,SideDoorDPS" ] },
+    assert.deepEqual(composed.patch, { options: [ "Enable.Mqtt.Topic." + CONTROLLER_MAC + "=unifi/gate", "Enable.Hub.Sensors=REL,REN,REX" ] },
       "the controller migration's own move survives and the retired entry beside it is rewritten");
   });
 

@@ -14,12 +14,11 @@
  * the library's own published vocabulary, which is read through rather than restated anywhere here.
  */
 import { ACCESS_AUTHENTICATION_TYPES, ACCESS_DOORBELL_REASON_CODES, ACCESS_RECOVERY_BACKOFF_MS, ACCESS_RECOVERY_REFUSAL_SCHEDULE_MS, ACCESS_RECOVERY_STEADY_INTERVAL_MS,
-  AccessApiError, AccessBootstrapError, AccessConfigurationError, AccessError, AccessProtocolError, AccessRequestError, isControllerRefusal, isEnterpriseHubRecord, isHub,
+  AccessApiError, AccessBootstrapError, AccessConfigurationError, AccessError, AccessProtocolError, AccessRequestError, hubDoorScopes, isControllerRefusal, isHub,
   isPrivilegeRefusal, isReader, isSignInRefusal, normalizeActorType, normalizeMacAddress, portBindings, selectAccessPoints, terminalInput } from "unifi-access";
 import { ACCESS_WEBHOOK_PATH_PREFIX, ACCESS_WEBHOOK_PORT } from "./settings.ts";
 import type { AccessActorType, AccessApiCode, AccessDoorStateEntry, AccessLockRule, AccessMethod, AccessOfficialUser, AccessOfficialWebhookEndpoint,
-  AccessOfficialWebhookEndpointWrite, AccessState, AccessStateDevice, AccessStateDoor, AccessWebhookDelivery, AccessWebhookDoorUnlockObject,
-  ConnectIdentity } from "unifi-access";
+  AccessOfficialWebhookEndpointWrite, AccessState, AccessStateDevice, AccessWebhookDelivery, AccessWebhookDoorUnlockObject, ConnectIdentity } from "unifi-access";
 import type { AccessControllerTokens, AccessModelKey } from "./options.ts";
 import type { FeatureOptionChoice, Nullable, RetryBackoff, TransportFailureKind } from "homebridge-plugin-utils";
 import { classifyTransportError, connectionFaultLevel, formatErrorMessage, sameEntries, sanitizeName, scopeSafeId } from "homebridge-plugin-utils";
@@ -28,8 +27,18 @@ import { AccessReservedNames } from "./types.ts";
 import type { IncomingHttpHeaders } from "node:http";
 import { isIP } from "node:net";
 
-// The device type the controller reports for an Enterprise Access Hub, and the type whose per-port records carry a source_id that participates in accessory identity.
-const ENTERPRISE_HUB_DEVICE_TYPE = "UAH-Ent";
+/* The device types of the hub models that can run several doors: the Enterprise Access Hub, the UA Gate and the UA Retrofit Hub. Every door of one of these is an
+ * accessory of its own, identified by its hub's serial and the port that drives it and titled by its door, however many of its doors are set up, so adding or
+ * removing a door in Access never changes another door's identity. The models are named rather than read off a record, because a record reached through an API
+ * token alone carries no port bindings and cannot say how many doors its hardware runs. A door unifi-access splits out of a hub driving several is identified by
+ * its port whatever its model, so a multi-door model this list does not name is still right once it runs two doors.
+ */
+const MULTI_DOOR_DEVICE_TYPES: ReadonlySet<string> = new Set([ "UAH-Ent", "UGT", "URET" ]);
+
+/* The port a UA Gate's vehicle gate is bound on. The Access device definition places the gate's first door on port 1 as its gate operator and its second on port 2
+ * as an ordinary door, so the port is what tells the vehicle gate from the pedestrian door, whatever the controller wrote beside either binding.
+ */
+const GATE_VEHICLE_PORT = "port1";
 
 // The unlock delivery this plugin consumes. The name comes from the settings vocabulary rather than a retyped literal, so the payload type follows the event name
 // the registration asks for.
@@ -370,40 +379,77 @@ export function isSupportedAccessDevice(device: AccessStateDevice): boolean {
   return isHub(device) || isReader(device);
 }
 
-/**
- * The Enterprise Access Hub port identity suffix - the one statement of the formula that distinguishes one port of a multi-door hub from its siblings. An
- * Enterprise hub drives several doors through one MAC address, so the MAC alone cannot identify the accessory a port becomes.
+/* The door a whole record stands for when it is one door of a multi-door model: the record's port bindings name exactly one door, and the binding naming it names
+ * its port. The binding taken is the first naming that door, which is the one unifi-access holds the door by. A door unifi-access split out of a hub driving several
+ * is not one of these, because that record carries its port as its own top-level source.
  *
- * One consumer calls this rather than restating the formula. {@link deviceSerial} appends it to the decorated serial, so the identity every consumer addresses a
- * device by, and the seed its accessory is minted from, carries the port, and one hub's ports are distinct devices and distinct accessories.
+ * @param device - The device record to read.
  *
- * @param device - The device record whose suffix is wanted.
- *
- * @returns The suffix, or the empty string for any record that is not an identified Enterprise port.
+ * @returns The door's port and the name the controller wrote beside its binding, or `undefined` where the record stands for no single door of a multi-door model.
  */
-export function entPortSuffix(device: AccessStateDevice): string {
+function soleDoorBinding(device: AccessStateDevice): { name: string | undefined; port: string } | undefined {
 
-  if((device.device_type !== ENTERPRISE_HUB_DEVICE_TYPE) || (device.source_id === undefined)) {
+  if(!MULTI_DOOR_DEVICE_TYPES.has(device.device_type) || (device.source_id !== undefined)) {
 
-    return "";
+    return undefined;
   }
 
-  return "-" + device.source_id.toUpperCase();
+  const [ binding, ...others ] = portBindings(device);
+
+  if((binding?.port === undefined) || others.some(other => other.doorId !== binding.doorId)) {
+
+    return undefined;
+  }
+
+  return { name: binding.name, port: binding.port };
+}
+
+/**
+ * The port a record stands for as one door of a multi-door hub - the one statement of which port, where any, qualifies a device's identity beside its hub's serial.
+ * A multi-door hub drives several doors through one MAC address, so the MAC alone cannot identify the accessory a door becomes.
+ *
+ * A door unifi-access split out of a hub driving several carries its port as its own top-level source, whatever its model. A whole record of a model that can run
+ * several doors stands for its one door when its bindings name exactly one, and takes that binding's port, so a door keeps its identity whether its hub is split
+ * or whole. Every other record answers no port, which is what keeps a UA Hub, a UA Hub Door Mini and a UA Ultra on their plain serial whatever their records bind.
+ *
+ * @param device - The device record to read.
+ *
+ * @returns The port as the controller spells it, or `undefined` for a record that is no door of a multi-door hub.
+ */
+export function multiDoorPort(device: AccessStateDevice): string | undefined {
+
+  return device.source_id ?? soleDoorBinding(device)?.port;
+}
+
+/**
+ * Whether a record is a UA Gate's vehicle gate: one door of a UA Gate, bound on the port the Access device definition gives the gate operator. This is the one
+ * statement of the role, read wherever the vehicle gate differs from the pedestrian door: the presentation the automatic door service resolves to, whether the door's
+ * position is always reported, the garage door opener's commands, and the label the status feed shows. What the two doors share - the gate's own lock path - asks
+ * the model instead.
+ *
+ * @param device - The device record to read.
+ *
+ * @returns `true` for the vehicle gate.
+ */
+export function isVehicleGate(device: AccessStateDevice): boolean {
+
+  return (device.device_type === "UGT") && (multiDoorPort(device) === GATE_VEHICLE_PORT);
 }
 
 /* The display model each hub device type presents as. The official API answers a device's hardware type and no display model at all, while the topology document
- * answers both, so this map is what lets a record from either surface be read the same way.
+ * answers both, so this map is what lets a record from either surface be read the same way, and it is the hardware model the settings page scopes options on.
  *
- * Only the hub types are named. A hub's display model is what the feature options scope on, so getting one wrong would silently change which options a user is
+ * Only the hub types are named. A hub's hardware model is what the feature options scope on, so getting one wrong would silently change which options a user is
  * offered; a reader's is shown to the user and read by nothing, and the roles themselves are classified by the controller's own capability flags rather than by
- * any model name, so a reader needs no entry here to behave correctly.
+ * any model name, so a reader needs no entry here to behave correctly. The UA Retrofit Hub is named by the type alias the Access device definition gives it.
  */
 const HUB_DISPLAY_MODELS: Record<string, string> = {
 
   "UA-Hub-Door-Mini": "UA Hub Door Mini",
   "UA-ULTRA": "UA Ultra",
   "UAH": "UA Hub",
-  "UGT": "UA Gate"
+  "UGT": "UA Gate",
+  "URET": "UA Retrofit Hub 2"
 };
 
 /**
@@ -429,23 +475,28 @@ export function officialDeviceModel(deviceType: string): string {
  * An empty string reads as absent. The topology document has been observed to answer one, and an empty model is no model...so it falls through to the next arm
  * rather than presenting the user with a blank where a model belongs.
  *
+ * A door of a multi-door hub is modeled as its hub with the door's port beside it. unifi-access composes that for every door it splits out of a hub driving several,
+ * so the port is added here to a whole record standing for one door alone, and a door reads the same whether its hub is split or whole.
+ *
  * @param device - The device record whose model is wanted.
  *
  * @returns The model, which always answers something a user recognizes.
  */
 export function deviceModel(device: AccessStateDevice): string {
 
+  const door = soleDoorBinding(device);
+  let model = officialDeviceModel(device.device_type);
+
   if(device.display_model?.length) {
 
-    return device.display_model;
+    model = device.display_model;
+  } else if(device.model?.length) {
+
+    model = device.model;
   }
 
-  if(device.model?.length) {
-
-    return device.model;
-  }
-
-  return officialDeviceModel(device.device_type);
+  // The port spelled as unifi-access spells it in the model of a door it splits out: its first letter capitalized.
+  return (door === undefined) ? model : (model + " " + door.port.charAt(0).toUpperCase() + door.port.slice(1));
 }
 
 /**
@@ -453,11 +504,21 @@ export function deviceModel(device: AccessStateDevice): string {
  * controller's getDeviceName names a device in a log line by it, or by the device's model where it is empty, unless handed another name, and a device's own lines
  * hand it another only where a custom name resolves. The name HomeKit carries below starts from the alias and the record's name in the same order.
  *
+ * A door of a multi-door hub is named for its door. A door unifi-access splits out carries the door's name as its alias already, and a whole record standing for one
+ * door takes the name the controller wrote beside that door's binding ahead of its own, so a door reads the same whether its hub is split or whole.
+ *
  * @param device - The device record whose name is wanted.
  *
- * @returns The alias, or the record's name where the alias is empty.
+ * @returns The door's name for a whole record standing for one door of a multi-door hub, and otherwise the alias, or the record's name where the alias is empty.
  */
 export function deviceName(device: AccessStateDevice): string {
+
+  const door = soleDoorBinding(device)?.name;
+
+  if(door?.length) {
+
+    return door;
+  }
 
   return device.alias.length ? device.alias : device.name;
 }
@@ -480,7 +541,8 @@ export interface AccessDeviceDisplayName {
 /**
  * The name HomeKit carries for a device: the first of the custom name the user set, the alias, the record's name, the model, and the literal "Access Device"
  * that has anything left once HomeKit's naming rules are applied, as those rules leave it. This is the one statement of the rule, read by the mint, by every
- * configure pass and rename the device makes, and by the settings server, so none of them can name a device differently.
+ * configure pass and rename the device makes, and by the settings server, so none of them can name a device differently. A whole record standing for one door of a
+ * multi-door hub puts the name the controller wrote beside that door's binding ahead of its alias, as {@link deviceName} does.
  *
  * HAP refuses to mint an accessory whose display name is empty, and a name that is empty, blank, or made only of characters HomeKit disallows sanitizes to
  * nothing, so each step falls through on an empty sanitized result rather than on an absent member alone. The custom name arrives resolved, already refused
@@ -505,7 +567,7 @@ export function deviceDisplayName(device: AccessStateDevice, { override = null }
 
   let passedOver: Nullable<string> = null;
 
-  for(const candidate of [ device.alias, device.name ]) {
+  for(const candidate of [ soleDoorBinding(device)?.name, device.alias, device.name ]) {
 
     if(!candidate) {
 
@@ -530,7 +592,7 @@ export function deviceDisplayName(device: AccessStateDevice, { override = null }
 declare const decoratedSerialBrand: unique symbol;
 
 /**
- * A hardware identity in the plugin's decorated spelling: colon-free, uppercase, with the Enterprise port suffix where one applies. That is the spelling this
+ * A hardware identity in the plugin's decorated spelling: colon-free, uppercase, with a door's port suffix where one applies. That is the spelling this
  * family of plugins and libraries shares, and the one unifi-access stores every MAC address it holds in. The brand is a compile-time marker over a plain string -
  * `serialForm` is where a value earns it, and a branded value widens back into `string` freely - so a boundary that requires the decorated spelling can declare it
  * and turn a raw MAC address into a compile error, while raw-JavaScript callers see an ordinary string.
@@ -548,8 +610,8 @@ export type DecoratedSerial = string & { readonly [decoratedSerialBrand]: true }
  * and normalizing at the boundary rather than at each use is what lets an option a user edits in the webUI resolve at runtime, whichever surface the device was
  * listed from.
  *
- * It keeps a body of its own rather than deferring to the library's `normalizeMacAddress`, which addresses a MAC address alone: a decorated serial may carry an
- * Enterprise port qualifier, and this accepts one.
+ * It keeps a body of its own rather than deferring to the library's `normalizeMacAddress`, which addresses a MAC address alone: a decorated serial may carry a
+ * door's port qualifier, and this accepts one.
  *
  * @param identity - The hardware identity to normalize.
  *
@@ -594,10 +656,13 @@ export function controllerIdentity(options: { address: string; mac?: string }): 
 }
 
 /**
- * The decorated serial a device record presents as: the normalized hardware identity with the Enterprise port suffix where one applies. This is the device's
- * identity - what the device base carries as its own `id`, what every feature-option read scopes on, what an MQTT topic's tail spells, what the webUI decorates
- * its device list with, and what the status panel matches a record by - so a consumer holding one matches a record by composing this same statement rather than
- * restating the formula.
+ * The decorated serial a device record presents as: the normalized hardware identity with a door's port suffix where one applies. This is the device's identity -
+ * what the device base carries as its own `id`, what the accessory is minted from, what every feature-option read scopes on, what an MQTT topic's tail spells,
+ * what the webUI decorates its device list with, what HomeKit shows as the accessory's serial number, and what the status panel matches a record by - so a
+ * consumer holding one matches a record by composing this same statement rather than restating the formula.
+ *
+ * The suffix is the port {@link multiDoorPort} answers, which only a door of a multi-door hub carries, so every door of such a hub is a distinct device and a
+ * distinct accessory, and a door keeps its identity whether its hub is split or whole and however its hub is reached.
  *
  * It is total for every record that carries a hardware identity: a plain string composition that never throws. That is what lets it sit unguarded on the
  * membership loop, on the startup discovery walk, and in the status feed, none of which carries a per-device guard to absorb a fault.
@@ -615,22 +680,77 @@ export function controllerIdentity(options: { address: string; mac?: string }): 
  */
 export function deviceSerial(device: AccessStateDevice & { mac: string }): DecoratedSerial {
 
-  return (serialForm(device.mac) + entPortSuffix(device)) as DecoratedSerial;
+  const port = multiDoorPort(device);
+
+  return (serialForm(device.mac) + ((port === undefined) ? "" : ("-" + port.toUpperCase()))) as DecoratedSerial;
+}
+
+/* How membership treats one device record:
+ *
+ *   - `member`: the record is projected as it stands - anything that is not a hub, and a hub driving exactly one door.
+ *   - `noDoor`: a hub driving no door, left out until Access assigns it one.
+ *   - `noPortBinding`: a multi-door model reached with no topology census, whose record binds no port, left out because none of its doors can be addressed.
+ *   - `split`: a hub driving several doors, projected through the doors unifi-access splits out of it rather than as itself.
+ */
+export type MembershipVerdict = "member" | "noDoor" | "noPortBinding" | "split";
+
+/**
+ * How membership treats one device record, as the one statement of that rule: {@link membershipRecords} projects the records it answers `member` for, and the
+ * controller says once why a hub it leaves out is not in HomeKit, so the walk and the line can never disagree about which hubs those are.
+ *
+ * A hub drives the doors unifi-access's own door rule names, and only the first two are read, because none, one and several are all this asks. A multi-door model
+ * binding no port is left out even where it stands at a door: the Access device definition places these models at the building, so the door such a record names is
+ * no door any one of its ports could be addressed by. Why it binds none is read off the topology root, which only a topology census seeds. With no root the
+ * connection reached the official API alone, whose records carry no port bindings at all, so the hub's doors are unseen rather than unassigned. With a root the
+ * record is the topology's own, and a topology record binding none of its ports is a hub Access has assigned no door.
+ *
+ * @param device - The device record to classify.
+ * @param state  - The controller state: its doors decide whether a hub binding no port drives the location it stands at, and its root whether a topology census was
+ *                 reached.
+ *
+ * @returns The verdict.
+ */
+export function membershipVerdict(device: AccessStateDevice, state: Pick<AccessState, "doors" | "root">): MembershipVerdict {
+
+  if(!isHub(device)) {
+
+    return "member";
+  }
+
+  if(MULTI_DOOR_DEVICE_TYPES.has(device.device_type) && !portBindings(device).length) {
+
+    return (state.root === null) ? "noPortBinding" : "noDoor";
+  }
+
+  switch([...hubDoorScopes(device, state.doors).take(2)].length) {
+
+    case 0:
+
+      return "noDoor";
+
+    case 1:
+
+      return "member";
+
+    default:
+
+      return "split";
+  }
 }
 
 /**
- * Which devices this plugin projects into HomeKit, as the one statement of that rule: every managed device record less the building-hosted Enterprise parent -
- * which answers through its ports alone - followed by every managed record in the access-point expansion, where those ports live. Each record is yielded already
- * narrowed to one carrying a hardware identity, so every consumer downstream composes an identity for it without a guard of its own.
+ * Which devices this plugin projects into HomeKit, as the one statement of that rule: every managed device record {@link membershipVerdict} answers `member` for,
+ * followed by every managed record in the access-point expansion, where the doors of a hub driving several live. Each record is yielded already narrowed to one
+ * carrying a hardware identity, so every consumer downstream composes an identity for it without a guard of its own.
  *
- * A generator rather than an array, because the selector below walks this once per dispatch and wants no intermediate allocation, while the webUI's device list
+ * A generator rather than an array, because the selector below walks this once per change and wants no intermediate allocation, while the webUI's device list
  * and the status feed's view resolution consume the same walk and stop where they like.
  *
  * Capability classification deliberately does not gate membership. A managed-but-unsupported record stays a member so that the adoption path's classification gate
  * and its log-once remain reachable.
  *
- * Which devices this plugin projects into HomeKit is consumer policy, which is why it lives here rather than in the library - while the Enterprise split it must not
- * drift from is consumed through the library's own exported predicate.
+ * Which devices this plugin projects into HomeKit is consumer policy, which is why it lives here rather than in the library - while the split into doors it must not
+ * drift from is the library's own door rule, read through its exported door scopes and its expansion.
  *
  * @param state - The controller state to read membership from.
  *
@@ -638,21 +758,22 @@ export function deviceSerial(device: AccessStateDevice & { mac: string }): Decor
  */
 export function *membershipRecords(state: AccessState): Iterable<AccessStateDevice & { mac: string }> {
 
-  // The plain device records, less the building-hosted Enterprise parent - it answers only through its ports, which the expansion below contributes.
+  // The plain device records the verdict projects as they stand, which leaves out a hub driving several doors, whose doors the expansion below contributes.
   for(const device of state.devices.values()) {
 
-    if(isManagedRecord(device) && !isEnterpriseHubRecord(device, state)) {
+    if(isManagedRecord(device) && (membershipVerdict(device, state) === "member")) {
 
       yield device;
     }
   }
 
-  // The Enterprise ports. The expansion spreads the hub's own fields onto each port, so the hub's managedness goes through the same read the plain records take.
-  for(const port of selectAccessPoints(state)) {
+  // The doors of each hub driving several. The expansion spreads the hub's own fields onto each door, so the hub's managedness goes through the same read the plain
+  // records take.
+  for(const door of selectAccessPoints(state)) {
 
-    if(isManagedRecord(port)) {
+    if(isManagedRecord(door)) {
 
-      yield port;
+      yield door;
     }
   }
 }
@@ -679,50 +800,76 @@ export function *projectedRecords(state: AccessState): Iterable<AccessStateDevic
 }
 
 /**
- * Create this controller's HomeKit membership selector - a content-memoized view of which devices the plugin should be tracking.
+ * One member of the HomeKit membership: the record identity the client answers its handles by, beside the device identity the accessory is keyed by.
+ */
+export interface MembershipEntry {
+
+  readonly id: string;
+  readonly identity: DecoratedSerial;
+}
+
+/**
+ * Create this controller's HomeKit membership selector - a memoized view of which devices the plugin should be tracking, each as the record it is read from and the
+ * identity its accessory carries.
  *
  * The membership rule itself is {@link membershipRecords}, whose other consumers are the webUI's device list and the status feed's view resolution; what the
- * selector adds is the identity projection and the memo. It returns the PREVIOUS array whenever the recomputed identities are element-wise identical, so the
- * store's observation - which dedups by reference - wakes only on a genuine membership change and never on record churn. An `is_managed` flip moves the list
- * itself, so an unmanaged hub becoming managed can never have its wake suppressed by the memoization.
+ * selector adds is the projection into entries and the memo. An entry is compared whole, so a record that comes to stand for another door wakes an observer as
+ * surely as a record arriving or leaving, while the PREVIOUS array comes back whenever every entry is element-wise identical, so the store's
+ * observation - which dedups by reference - never wakes on record churn. An `is_managed` flip moves the list itself, so an unmanaged hub becoming managed can
+ * never have its wake suppressed by the memoization.
+ *
+ * Membership is a function of the devices, the doors and the topology root the state holds and nothing else, so a state carrying the very references the last walk
+ * read answers that walk's array without walking again: the selector runs on every dispatch, and a dispatch that moves none of them costs a comparison of each.
  *
  * This is a factory rather than a shared selector because the memo is one slot per instance: a single module-level selector would be thrashed by two controllers'
  * interleaved stores, defeating the reference stability for both. Each controller creates its own and threads it to both the seed reconcile and the observe loop.
  *
  * @returns A membership selector instance.
  */
-export function createMembershipIdsSelector(): (state: AccessState) => readonly string[] {
+export function createMembershipSelector(): (state: AccessState) => readonly MembershipEntry[] {
 
-  let previous: readonly string[] = [];
+  let devices: AccessState["devices"] | undefined;
+  let doors: AccessState["doors"] | undefined;
+  let previous: readonly MembershipEntry[] = [];
+  let root: AccessState["root"] | undefined;
 
-  return (state: AccessState): readonly string[] => {
+  return (state: AccessState): readonly MembershipEntry[] => {
 
-    const ids: string[] = [];
-
-    for(const device of membershipRecords(state)) {
-
-      ids.push(device.unique_id);
-    }
-
-    // Hand back the previous array when nothing about membership moved, which is what keeps an observer asleep through the record churn a busy controller produces.
-    if(sameEntries(ids, previous, (id, held) => id === held)) {
+    if((state.devices === devices) && (state.doors === doors) && (state.root === root)) {
 
       return previous;
     }
 
-    previous = ids;
+    devices = state.devices;
+    doors = state.doors;
+    root = state.root;
 
-    return ids;
+    const entries: MembershipEntry[] = [];
+
+    for(const device of membershipRecords(state)) {
+
+      entries.push({ id: device.unique_id, identity: deviceSerial(device) });
+    }
+
+    // Hand back the previous array when nothing about membership moved, which is what keeps an observer asleep through the record churn a busy controller produces.
+    if(sameEntries(entries, previous, (entry, held) => (entry.id === held.id) && (entry.identity === held.identity))) {
+
+      return previous;
+    }
+
+    previous = entries;
+
+    return entries;
   };
 }
 
 /**
- * Resolve a device record by its identity - the plain device records first, then the Enterprise port expansion, which is where a building-hosted hub's per-door
- * records live.
+ * Resolve a device record by its record identity - the plain device records first, then the access-point expansion, which is where the doors of a hub driving
+ * several live.
  *
- * Every consumer that turns a membership identity back into the record behind it reads this one statement: the controller's discovery walk, its membership
- * reconcile and its accessory-UUID sweep, and the status feed's liveness read, per-device observation, and row composition. The library memoizes the expansion
- * against the hub record it was built from, so a port's record comes back as the same object across churn that leaves its hub's record untouched.
+ * Every consumer that turns a membership identity back into the record behind it reads this one statement: the controller's discovery walk and its membership
+ * reconcile, and the status feed's liveness read, per-device observation, and row composition. The library memoizes the expansion against the hub record it was
+ * built from, so a door's record comes back as the same object across churn that leaves its hub's record untouched.
  *
  * @param id    - The identity to resolve, as membership names it.
  * @param state - The controller state to resolve against.
@@ -752,6 +899,31 @@ export function recordByMac(mac: string, records: Iterable<AccessStateDevice>): 
   for(const device of records) {
 
     if((device.mac !== undefined) && (serialForm(device.mac) === serial)) {
+
+      return device;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Resolve a device record by the device identity an accessory was minted under, in any spelling. Every door of a multi-door hub names its hub's MAC address, so an
+ * accessory recording its identity is named from the record that identity is composed from rather than from whichever record names the same hardware first, and a
+ * door whose record has gone is named by nothing rather than by its hub.
+ *
+ * @param identity - The device identity to resolve, as an accessory's context records it.
+ * @param records  - The records to resolve it against.
+ *
+ * @returns The first record composing that identity, or `undefined` where none does.
+ */
+export function recordByIdentity(identity: string, records: Iterable<AccessStateDevice>): AccessStateDevice | undefined {
+
+  const serial = serialForm(identity);
+
+  for(const device of records) {
+
+    if(isManagedRecord(device) && (deviceSerial(device) === serial)) {
 
       return device;
     }
@@ -904,221 +1076,31 @@ export function hasDpsEvidence(entry: AccessDoorStateEntry | undefined): boolean
   return (position !== undefined) && (position !== "none");
 }
 
-/* The ports a UA Gate serves its doors from and the relays behind those ports, as a captured gate record names them: port 1 serves the main door through its operator
- * relay, and port 2 serves the side door through its door-lock relay. The library passes a binding's port and relay key through uninterpreted, because which port
- * serves which door is policy rather than protocol, so that is stated here and nowhere else.
- */
-const GATE_MAIN_PORT = "port1";
-const GATE_SIDE_PORT = "port2";
-const GATE_OPERATOR_RELAY = "output_oper1_relay";
-const GATE_DOOR_LOCK_RELAY = "output_door_lock_relay";
-
-/**
- * The doors a UA Gate's discovery landed on, and what decided them.
- */
-export interface GateDoorLocations {
-
-  /** `binding` when port 1 on its operator relay and port 2 on its door-lock relay name two different topology doors, and `guess` otherwise. */
-  readonly basis: "binding" | "guess";
-
-  /** The main door's location identifier, absent where no main door was discovered. */
-  mainDoorLocationId?: string;
-
-  /** The side door's location identifier, absent where no side door was discovered or none is in scope. */
-  sideDoorLocationId?: string;
-}
-
-/**
- * The main and side door locations a UA Gate resolves to, from its device record, the topology's doors collection and the roles it already holds - the one statement
- * of the gate's door-discovery heuristic.
- *
- * This serves the UA Gate alone: that hardware drives two doors through one device record, and the library derives no per-door topology facts for a device it
- * cannot tell the doors of apart, so the resolution is a heuristic over the record's own bindings and the doors' names. A single-door hub's door is the library's
- * own published resolution and never passes through here.
- *
- * The side arm runs only when the caller says a side door is in scope, because what makes one eligible differs by consumer: the hub gates it on the user's
- * side-door preference, while an evidence-only consumer asks on the hardware class alone.
- *
- * The held arm stands above the port binding the controller publishes for a port, and only for a record carrying no relay data. That binding outranks every other arm,
- * because it is the same binding the library's own single-door resolution reads. Port 1 names the main door and port 2 names the side door, whatever the controller wrote
- * beside them and whatever binding stands on another port. Each port answers with the first binding delivered on it, so delivery order decides nothing while each port
- * carries one binding, and decides the role where a record lists two on one port. A door the topology lacks takes no role on any arm, so a port bound to one answers
- * nothing.
- *
- * Whenever the record binds any of the topology's doors, every arm below the ports chooses among those doors alone, because the topology is every door on the
- * controller and a door of another hub must never take either role. They keep topology order, so the order the controller delivered the bindings in decides nothing,
- * and only a record binding none of the topology's doors reads the whole topology. Wherever the record binds one of them and no hold answers, port 1 bound to a door the
- * topology lacks leaves the main door vacant and port 2 bound to one leaves the side door vacant, whichever other door the record binds, so a command refuses rather than
- * reaching a door its port never named.
- *
- * The main door's arms below the ports read one pool: those doors without port 2's door, which the side role owns whether or not a side door is in scope, and without
- * the held side door, or no doors at all where port 1 leaves the role vacant. An empty pool leaves the main door vacant. The embedded door member and the location the
- * record names fall behind the ports as topology snapshots - the first of which the official surface never carries - while both still outrank a name that merely looks
- * like a main gate.
- *
- * A record carrying no relay key on any binding has nothing that identifies a door, and delivered bindings can lose their relay keys without anything having moved, so
- * such a record keeps the roles the caller holds rather than guessing them afresh. A held door holds only while it is among the doors the record binds, or the whole
- * topology where it binds none, which is what lets a lost door, or one outside the doors a bare binding names, give up its role. A role held by no door is simply absent,
- * so such a pass can still fill it from a door the record binds, and only from one: a caller passing what it holds is past adoption, so a record with no relay data
- * binding no known door moves nothing and fills nothing, and a role it finds empty stays empty until a record binds a known door or carries relay data.
- *
- * The answer also says what decided the roles: the bindings, when port 1 on its operator relay and port 2 on its door-lock relay name two different topology doors, or a
- * guess otherwise. Only the first identifies the doors, whichever roles the caller put in scope, so a caller can tell a resolution it can trust from one a user may need
- * to check.
- *
- * An options object because a positional boolean beside two structural arguments would read as noise at the call site.
- *
- * @param options - The device record, the topology's doors, the roles the caller holds on any pass past adoption, and whether the side arm should run.
- *
- * @returns The discovered door location identifiers, each member absent where its door went undiscovered, and whether the bindings named the roles.
- */
-export function discoverDoorLocations(options: { device: AccessStateDevice; doors: readonly AccessStateDoor[];
-  held?: Pick<GateDoorLocations, "mainDoorLocationId" | "sideDoorLocationId">; sideDoorEligible: boolean; }): GateDoorLocations {
-
-  const { device, doors, held, sideDoorEligible } = options;
-
-  // The door each of the record's own ports names, counted only where the topology carries it. The port is what names the role, and its first delivered binding
-  // answers for it, so delivery order decides nothing with one binding per port and decides the role with two on a port.
-  const bindings = portBindings(device);
-  const mainBinding = bindings.find(binding => binding.port === GATE_MAIN_PORT);
-  const sideBinding = bindings.find(binding => binding.port === GATE_SIDE_PORT);
-  const knownDoor = (doorId: string | undefined): string | undefined => doors.some(door => door.unique_id === doorId) ? doorId : undefined;
-  const mainPortDoor = knownDoor(mainBinding?.doorId);
-  const sidePortDoor = knownDoor(sideBinding?.doorId);
-
-  // The topology's doors this record binds, in topology order, which every arm below the ports chooses among whenever there are any.
-  const bound = doors.filter(door => bindings.some(binding => binding.doorId === door.unique_id));
-  const candidates = bound.length ? bound : doors;
-
-  // A relay key on any binding at all is relay data, so a record carrying one takes its roles from what it says and only a record carrying none keeps what is held.
-  const noRelayData = !bindings.some(binding => binding.relayKey !== undefined);
-  const holding = (doorId: string | undefined): string | undefined => (noRelayData && candidates.some(door => door.unique_id === doorId)) ? doorId : undefined;
-  const heldMainDoor = holding(held?.mainDoorLocationId);
-  const heldSideDoor = holding(held?.sideDoorLocationId);
-
-  /* What each role's arms below the ports choose among. The main door's list leaves the side role's doors out whether or not a side door is in scope, so the preference
-   * never moves the main door. A port naming a door the topology lacks empties its role's list wherever the record binds a known door, because that port already said
-   * which door the role belongs to and any other door the record binds would be a guess past it...a record binding none has no door of its own to stay among, so it keeps
-   * the guess at adoption and wherever it carries relay data. A caller passing what it holds is past adoption, and there a record saying nothing moves nothing and fills
-   * nothing, so each list is empty.
-   */
-  const silent = held && noRelayData && !bound.length;
-  const pool = (silent || (bound.length && mainBinding && !mainPortDoor)) ? [] :
-    candidates.filter(door => (door.unique_id !== sidePortDoor) && (door.unique_id !== heldSideDoor));
-  const sideCandidates = (silent || (bound.length && sideBinding && !sidePortDoor)) ? [] : candidates;
-  const primaryDoorId = device.door?.unique_id;
-  const trusted = mainPortDoor && sidePortDoor && (mainPortDoor !== sidePortDoor) && (mainBinding?.relayKey === GATE_OPERATOR_RELAY) &&
-    (sideBinding?.relayKey === GATE_DOOR_LOCK_RELAY);
-
-  const discovered: GateDoorLocations = { basis: trusted ? "binding" : "guess" };
-
-  // Strategy 1: Keep the main door the caller holds, where it still holds.
-  if(heldMainDoor) {
-
-    discovered.mainDoorLocationId = heldMainDoor;
-  } else if(mainPortDoor) {
-
-    // Strategy 2: Use the door port 1 is bound to.
-    discovered.mainDoorLocationId = mainPortDoor;
-  } else if(primaryDoorId && pool.some(door => door.unique_id === primaryDoorId)) {
-
-    // Strategy 3: Use the device's bound door as the main door.
-    discovered.mainDoorLocationId = primaryDoorId;
-  } else if(pool.some(door => door.unique_id === device.location_id)) {
-
-    // Strategy 4: Use the location the controller binds this device to.
-    discovered.mainDoorLocationId = device.location_id;
-  } else if(pool.length >= 1) {
-
-    // Strategy 5: Look for a door named like "main", "gate", "portail" (but not side/pedestrian).
-    const mainDoor = pool.find(door => /portail|main|gate|principal|entry|front/i.test(door.name) &&
-      !/portillon|side|pedestrian|pieton|wicket|back/i.test(door.name));
-
-    // Strategy 6: Use the first door as the main door.
-    discovered.mainDoorLocationId = mainDoor?.unique_id ?? pool[0]?.unique_id;
-  }
-
-  // Find the side door, where one is in scope. No arm here answers the main door, the held one included, so the side role never names the main door.
-  if(sideDoorEligible) {
-
-    // Strategy 1: Keep the side door the caller holds, where it still holds.
-    if(heldSideDoor && (heldSideDoor !== discovered.mainDoorLocationId)) {
-
-      discovered.sideDoorLocationId = heldSideDoor;
-    } else if(sidePortDoor && (sidePortDoor !== discovered.mainDoorLocationId)) {
-
-      // Strategy 2: Use the door port 2 is bound to.
-      discovered.sideDoorLocationId = sidePortDoor;
-    } else {
-
-      // Strategy 3: Look for a door named like "side", "portillon", "pedestrian".
-      const sideDoor = sideCandidates.find(door => (door.unique_id !== discovered.mainDoorLocationId) &&
-        /portillon|side|pedestrian|pieton|wicket|back|secondary/i.test(door.name));
-
-      if(sideDoor) {
-
-        discovered.sideDoorLocationId = sideDoor.unique_id;
-      } else if(discovered.mainDoorLocationId && (sideCandidates.length === 2)) {
-
-        // Strategy 4: If we have exactly two doors and one of them is the main door, the other one is the side door.
-        const otherDoor = sideCandidates.find(door => door.unique_id !== discovered.mainDoorLocationId);
-
-        discovered.sideDoorLocationId = otherDoor?.unique_id;
-      }
-    }
-  }
-
-  return discovered;
-}
-
-/**
- * The relay a UA Gate's record names for one of its doors, from the binding of the port that serves that door. It selects by port and reads no role, because a port
- * names its relay whichever door it serves, and a lock's first reading comes before discovery has resolved any role.
- *
- * @param options - The device record, and whether the side door's port is the one asked about.
- *
- * @returns The key of the port's relay, or `undefined` where the record binds no such port or names no relay for it.
- */
-export function gateDoorRelayKey(options: { device: AccessStateDevice; isSideDoor: boolean }): string | undefined {
-
-  const port = options.isSideDoor ? GATE_SIDE_PORT : GATE_MAIN_PORT;
-
-  return portBindings(options.device).find(binding => binding.port === port)?.relayKey;
-}
-
 /**
  * Whether a hub's door position sensor is eligible to be modeled, family by family - the one statement of the eligibility switch every consumer of that question
- * reads.
+ * reads, the hub's position reporting and the status feed's door row among them.
  *
- * Each family answers from what its own hardware establishes. A UA Gate answers no: it drives two doors, the library derives no topology facts for it, and its
- * sensor follows the paths its hardware has always used rather than an evidence read. A UA Ultra answers from the library's terminal read of its position input,
+ * Each door answers from what its own hardware establishes. A UA Gate's vehicle gate answers yes: its position is always reported, because the gate's opener
+ * renders from it, so its sensor is offered wherever the user's selection keeps it. A UA Ultra answers from the library's terminal read of its position input,
  * where the duty its one input is assigned to stands in for the wiring pair that hardware never carries - an input serving request-to-exit duty is not a door
  * position sensor, whatever the door's state entry happens to carry. Where that read establishes neither verdict - no port extension, no readable duty, a duty
  * outside the two the library knows, or no numbered reading rows for it to key the family on - the Ultra falls back to the door-state model like every other
- * family, which is where every other family answers from through {@link hasDpsEvidence}.
+ * door, which is where every other door, a UA Gate's pedestrian door included, answers from through {@link hasDpsEvidence}.
  *
  * @param options - The device record and the door's state entry, `undefined` where nothing has been established about the door.
  *
- * @returns `true` when the family's own evidence supports modeling a door position sensor.
+ * @returns `true` when the door's own evidence supports modeling a door position sensor.
  */
 export function dpsSensorEligible(options: { device: AccessStateDevice; entry: AccessDoorStateEntry | undefined }): boolean {
 
   const { device, entry } = options;
 
-  switch(device.device_type) {
+  if(isVehicleGate(device)) {
 
-    case "UGT":
-
-      return false;
-
-    case "UA-ULTRA":
-
-      return terminalInput(device, "dps").wired ?? hasDpsEvidence(entry);
-
-    default:
-
-      return hasDpsEvidence(entry);
+    return true;
   }
+
+  return (device.device_type === "UA-ULTRA") ? (terminalInput(device, "dps").wired ?? hasDpsEvidence(entry)) : hasDpsEvidence(entry);
 }
 
 /**
@@ -1167,8 +1149,8 @@ export function lockCommandRule(options: { delayInterval: number | undefined; is
 }
 
 /* How a hub's door is presented in HomeKit, as the choices the settings page offers. The service values are the HomeKit services the door is configured as, spelled as
- * the option value a user writes, such as Enable.Hub.Door.Service=GarageDoorOpener, and the automatic choice defers to the hardware: a UA Gate presents as a garage
- * door opener and every other hub as a lock.
+ * the option value a user writes, such as Enable.Hub.Door.Service=GarageDoorOpener, and the automatic choice defers to the hardware: a UA Gate's vehicle gate
+ * presents as a garage door opener and every other door as a lock.
  */
 export const doorServiceChoices = [
 
@@ -1182,22 +1164,23 @@ export type DoorServiceType = Exclude<typeof doorServiceChoices[number]["value"]
 
 /**
  * Resolve the configured door service choice against the hardware: an explicit service is taken as chosen, and anything else - the automatic choice, nothing
- * configured, or text the catalog does not offer - defers to the hardware's own default, a garage door opener for the UA Gate and a lock for every other hub.
+ * configured, or text the catalog does not offer - defers to the hardware's own default, a garage door opener for a UA Gate's vehicle gate and a lock for every
+ * other door, the gate's pedestrian door among them.
  *
- * @param options - The configured choice, or `null` or `undefined` where none resolves, and the hub's device type.
+ * @param options - The configured choice, or `null` or `undefined` where none resolves, and the hub's device record.
  *
  * @returns The service to configure the door as.
  */
-export function resolveDoorService(options: { choice: Nullable<string | undefined>; deviceType: string }): DoorServiceType {
+export function resolveDoorService(options: { choice: Nullable<string | undefined>; device: AccessStateDevice }): DoorServiceType {
 
-  const { choice, deviceType } = options;
+  const { choice, device } = options;
 
   if((choice === "Lock") || (choice === "GarageDoorOpener")) {
 
     return choice;
   }
 
-  return (deviceType === "UGT") ? "GarageDoorOpener" : "Lock";
+  return isVehicleGate(device) ? "GarageDoorOpener" : "Lock";
 }
 
 /* Access methods available to us for readers. The `method` column is the library's own name for each method: the access method state model is keyed by it, the
@@ -1259,24 +1242,22 @@ export function accessMethodChoices(device?: AccessStateDevice): FeatureOptionCh
 }
 
 /* What a choice function is handed to narrow its list: the two members of a device record that decide whether a member is offered. The narrowest shape both of the
- * settings page's device surfaces can supply is what is asked for, because only one of them carries a display model of its own - the official listing computes
- * one from the hardware type before it decorates its row.
+ * settings page's device surfaces can supply is what is asked for: the hardware type every record carries, which names the model a door of a multi-door hub shares
+ * with its hub, and the capabilities.
  */
-type ChoiceDevice = Pick<AccessStateDevice, "capabilities" | "display_model">;
+type ChoiceDevice = Pick<AccessStateDevice, "capabilities" | "device_type">;
 
 /* The contact sensors a hub offers, each with the hub models that drive it. One selection stands for the family, so this table is what the settings page narrows
  * to the hub in view, what the catalog publishes as its whole domain, and what the hub itself reads its selection against.
  *
- * The values are capitalized short names, exactly as the access-method choices are, because a value is what a user types into config.json. The side door's sensor
- * is spelled as one bare word for that reason: every other value is one, and the reading - the side door's own position sensor - survives the compression.
+ * The values are capitalized short names, exactly as the access-method choices are, because a value is what a user types into config.json.
  */
 const hubSensors = [
 
-  { label: "Door position sensor", models: [ "UA Ultra", "UA Hub", "UA Hub Door Mini", "UA Gate" ], value: "DPS" },
+  { label: "Door position sensor", models: [ "UA Ultra", "UA Hub", "UA Hub Door Mini", "UA Gate", "UA Retrofit Hub 2" ], value: "DPS" },
   { label: "Remote release", models: ["UA Hub"], value: "REL" },
   { label: "Request to enter", models: ["UA Hub"], value: "REN" },
-  { label: "Request to exit", models: [ "UA Ultra", "UA Hub", "UA Hub Door Mini" ], value: "REX" },
-  { label: "Side door position sensor", models: ["UA Gate"], value: "SideDoorDPS" }
+  { label: "Request to exit", models: [ "UA Ultra", "UA Hub", "UA Hub Door Mini" ], value: "REX" }
 ] as const satisfies readonly { label: string; models: readonly AccessModelKey[]; value: string }[];
 
 // The sensor member names as a type of their own, so a member spelled wrong or cased wrong where the hub tests its selection is a compile error rather than a
@@ -1313,8 +1294,9 @@ const logEvents = [
 export type LogEventName = typeof logEvents[number]["value"];
 
 /* Whether a member is offered for a device, on the settings page's own rule: a member gated on a capability is offered where the device reports it, and one gated
- * on models where the device's display model is among them. With no device there is nothing to narrow against, which is the global and controller views' answer
- * and the answer the hub's own reads take.
+ * on models where the device's hardware model is among them. The hardware model is read from the device type rather than from the display model, because a door
+ * unifi-access splits out of a multi-door hub carries its port in its display model and its hub's hardware in its type. With no device there is nothing to narrow
+ * against, which is the global and controller views' answer and the answer the hub's own reads take.
  *
  * @param device - The device to narrow against, or `undefined` for every member.
  * @param member - The member's capability gate, its model gate, or neither.
@@ -1333,7 +1315,7 @@ function memberOffered(device: ChoiceDevice | undefined, member: { capability?: 
     return device.capabilities.includes(member.capability);
   }
 
-  return member.models?.includes(device.display_model as AccessModelKey) === true;
+  return member.models?.includes(officialDeviceModel(device.device_type) as AccessModelKey) === true;
 }
 
 /**
@@ -1463,21 +1445,22 @@ export function doorbellRingAllowed(options: { filter: readonly string[]; guardI
  * `remote_view` because that is the capability the controller's own ring rail is named for...a reader that can be called carries it, and a reader that cannot does
  * not.
  *
- * First match wins. A hub offers one call surface in every observed topology, so ranking candidates would invent a distinction the hardware does not make. There is
- * deliberately no managedness or reachability filter either: a ring that fails loudly against a reader the controller cannot reach tells the user more than a silent
- * verdict that the hub has no doorbell at all.
+ * First match wins. A single-door hub offers one call surface in every observed topology, so ranking candidates would invent a distinction the hardware does not
+ * make. A door of a hub driving several shares its hub with its sibling doors' readers, so it names its own door as well, and only a reader placed at that door
+ * answers for it. There is deliberately no managedness or reachability filter either: a ring that fails loudly against a reader the controller cannot reach tells
+ * the user more than a silent verdict that the hub has no doorbell at all.
  *
- * @param options - The device records to search and the hub whose reader is wanted.
+ * @param options - The device records to search, the hardware address of the hub whose reader is wanted, and, for one door of a hub driving several, that door.
  *
- * @returns The reader's identifier, or `null` where no doorbell-capable reader is attached to the hub.
+ * @returns The reader's identifier, or `null` where no doorbell-capable reader is attached to the hub, or to the door where one is named.
  */
-export function doorbellReaderId(options: { devices: Iterable<AccessStateDevice>; hubId: string }): Nullable<string> {
+export function doorbellReaderId(options: { devices: Iterable<AccessStateDevice>; doorId?: string; hubId: string }): Nullable<string> {
 
-  const { devices, hubId } = options;
+  const { devices, doorId, hubId } = options;
 
   for(const device of devices) {
 
-    if((device.connected_uah_id === hubId) && device.capabilities.includes("remote_view")) {
+    if((device.connected_uah_id === hubId) && device.capabilities.includes("remote_view") && ((doorId === undefined) || (device.location_id === doorId))) {
 
       return device.unique_id;
     }

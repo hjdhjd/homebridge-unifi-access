@@ -10,18 +10,17 @@ import { ACCESS_DOORBELL_REASON_CODES, ACCESS_RECOVERY_BACKOFF_MS, ACCESS_RECOVE
   AccessAuthError, AccessAuthorizationError, AccessBootstrapError, AccessCertificateError, AccessClient, AccessConfigurationError, AccessNetworkError,
   AccessProtocolError, AccessRequestError, AccessTimeoutError, createStateStore, selectDoorStates } from "unifi-access";
 import { ACCESS_WEBHOOK_EVENTS, ACCESS_WEBHOOK_EVENT_LIST, ACCESS_WEBHOOK_PATH_PREFIX } from "./settings.ts";
-import type { AccessDoorStateEntry, AccessEventPacket, AccessOfficialUser, AccessOfficialWebhookEndpoint, AccessStateDevice, AccessStateDoor } from "unifi-access";
-import type { ConnectFailure, GateDoorLocations } from "./policy.ts";
-import { GATE_DOOR_LOCK_RELAY, GATE_OPERATOR_RELAY, ROOT_ID, buildingTopology, configRows, doorsTopology, gatePort, gatePorts, hubRecord,
-  readerRecord } from "./testing.helpers.ts";
+import type { AccessDoorStateEntry, AccessEventPacket, AccessOfficialUser, AccessOfficialWebhookEndpoint, AccessState, AccessStateDevice,
+  AccessStateDoor } from "unifi-access";
+import type { ConnectFailure, MembershipEntry } from "./policy.ts";
+import { ROOT_ID, configRows, doorsTopology, gatePort, gatePorts, hubRecord, readerRecord } from "./testing.helpers.ts";
 import { accessMethodChoices, accessMethods, accessoryOwnership, accessoryStranded, canTransition, composeConnectIdentity, computeStableSince, connectFailureReading,
-  createConnectRetryPolicy, createMembershipIdsSelector, describeUnlock, deviceDisplayName, deviceHasCapability, deviceModel, deviceName, deviceRecord, deviceSerial,
-  discoverDoorLocations, doorGuardChoices, doorServiceChoices,
-  doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction, dpsSensorEligible, entPortSuffix, gateDoorRelayKey, hasDpsEvidence, hubSensorChoices,
-  hubSensorModels, isManagedRecord, isStabilityWindowElapsed,
-  isSupportedAccessDevice, lockCommandRule, logEventChoices, membershipRecords, officialDeviceModel, orphanedWebhookRegistrations, projectedRecords,
-  reclaimFenceOpen, recordAvailable, recordByMac, resolveDoorService, resolveWebhookPort, serialForm, unlockAttribution, webhookDeliveryFresh, webhookEndpointPath,
-  webhookEndpointUrl, webhookRegistrationPlan, webhookRegistrations, webhookSignatureHeader } from "./policy.ts";
+  createConnectRetryPolicy, createMembershipSelector, describeUnlock, deviceDisplayName, deviceHasCapability, deviceModel, deviceName, deviceRecord, deviceSerial,
+  doorGuardChoices, doorServiceChoices, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction, dpsSensorEligible, hasDpsEvidence,
+  hubSensorChoices, hubSensorModels, isManagedRecord, isStabilityWindowElapsed, isSupportedAccessDevice, isVehicleGate, lockCommandRule, logEventChoices,
+  membershipRecords, membershipVerdict, multiDoorPort, officialDeviceModel, orphanedWebhookRegistrations, projectedRecords, reclaimFenceOpen, recordAvailable,
+  recordByIdentity, recordByMac, resolveDoorService, resolveWebhookPort, serialForm, unlockAttribution, webhookDeliveryFresh, webhookEndpointPath, webhookEndpointUrl,
+  webhookRegistrationPlan, webhookRegistrations, webhookSignatureHeader } from "./policy.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -50,10 +49,20 @@ function coreRecord(overrides: Record<string, unknown> = {}): AccessStateDevice 
   };
 }
 
-// Drive one refresh of a building topology carrying these devices through a real store; the caller reads the result through the store's own snapshot.
-function applyTopology(store: ReturnType<typeof createStateStore>, devices: Record<string, unknown>[]): void {
+/* Drive one refresh of a topology carrying these devices through a real store; the caller reads the result through the store's own snapshot. Every device hangs off
+ * the first door, so a hub drives that door unless an arm places it elsewhere, and the doors after the first stand empty, for the bindings an arm points at them.
+ */
+function applyTopology(store: ReturnType<typeof createStateStore>, devices: Record<string, unknown>[], doorIds: readonly string[] = ["door1"]): void {
 
-  store.applyRefreshDocuments({ controller: null, topology: buildingTopology(devices) });
+  const [ first = "door1", ...rest ] = doorIds;
+
+  store.applyRefreshDocuments({ controller: null, topology: doorsTopology([ { devices, id: first }, ...rest.map(id => ({ devices: [], id })) ]) });
+}
+
+// The record identity of each membership entry, in the order the selector answers them.
+function entryIds(entries: readonly MembershipEntry[]): string[] {
+
+  return entries.map(entry => entry.id);
 }
 
 /* The plain UA Hub of the capture corpus, carrying the unprefixed wiring and input key forms, with its door position wiring flipped on. The captured record reads
@@ -75,13 +84,13 @@ function plainHubRecord(overrides: Record<string, unknown> = {}): Record<string,
 test("the membership selector holds its array reference across non-membership churn", () => {
 
   const store = createStateStore({});
-  const selector = createMembershipIdsSelector();
+  const selector = createMembershipSelector();
 
   applyTopology(store, [hubRecord({})]);
 
   const first = selector(store.snapshot());
 
-  assert.deepEqual([...first], ["device1"]);
+  assert.deepEqual(first, [{ id: "device1", identity: "AABBCCDDEE01" }]);
 
   // A record field with nothing to do with membership advances, which mints a fresh devices map but must not mint a fresh membership array.
   applyTopology(store, [hubRecord({ firmware: "v2.0.0" })]);
@@ -96,19 +105,19 @@ test("the membership selector holds its array reference across non-membership ch
   const third = selector(store.snapshot());
 
   assert.notEqual(third, second);
-  assert.deepEqual([...third], [ "device1", "device2" ]);
+  assert.deepEqual(entryIds(third), [ "device1", "device2" ]);
 });
 
 test("an is_managed flip changes the membership array in both directions", () => {
 
   const store = createStateStore({});
-  const selector = createMembershipIdsSelector();
+  const selector = createMembershipSelector();
 
   applyTopology(store, [hubRecord({ is_managed: false })]);
 
   const unmanaged = selector(store.snapshot());
 
-  assert.deepEqual([...unmanaged], []);
+  assert.deepEqual(entryIds(unmanaged), []);
 
   // Adoption: the device becomes managed, so its identity enters membership and the observer must wake.
   applyTopology(store, [hubRecord({ is_managed: true })]);
@@ -116,7 +125,7 @@ test("an is_managed flip changes the membership array in both directions", () =>
   const adopted = selector(store.snapshot());
 
   assert.notEqual(adopted, unmanaged);
-  assert.deepEqual([...adopted], ["device1"]);
+  assert.deepEqual(entryIds(adopted), ["device1"]);
 
   // The reverse edge: unadoption takes the identity back out again.
   applyTopology(store, [hubRecord({ is_managed: false })]);
@@ -124,15 +133,15 @@ test("an is_managed flip changes the membership array in both directions", () =>
   const unadopted = selector(store.snapshot());
 
   assert.notEqual(unadopted, adopted);
-  assert.deepEqual([...unadopted], []);
+  assert.deepEqual(entryIds(unadopted), []);
 });
 
 test("two selector instances keep their own stability over independent stores", () => {
 
   const storeOne = createStateStore({});
   const storeTwo = createStateStore({});
-  const selectorOne = createMembershipIdsSelector();
-  const selectorTwo = createMembershipIdsSelector();
+  const selectorOne = createMembershipSelector();
+  const selectorTwo = createMembershipSelector();
 
   applyTopology(storeOne, [hubRecord({ unique_id: "one" })]);
   applyTopology(storeTwo, [hubRecord({ unique_id: "two" })]);
@@ -146,14 +155,54 @@ test("two selector instances keep their own stability over independent stores", 
 
   assert.equal(selectorOne(storeOne.snapshot()), firstOne);
   assert.equal(selectorTwo(storeTwo.snapshot()), firstTwo);
-  assert.deepEqual([...firstOne], ["one"]);
-  assert.deepEqual([...firstTwo], ["two"]);
+  assert.deepEqual(entryIds(firstOne), ["one"]);
+  assert.deepEqual(entryIds(firstTwo), ["two"]);
+});
+
+test("the membership selector answers its last array without walking again while the devices, the doors and the root are the same references", () => {
+
+  const store = createStateStore({});
+  const selector = createMembershipSelector();
+
+  applyTopology(store, [hubRecord({})]);
+
+  // A devices map that counts the walks over it, standing in for the one the store holds, so a walk the memo skipped is one the count never sees.
+  const devices = new (class extends Map<string, AccessStateDevice> {
+
+    public walks = 0;
+
+    public override values(): MapIterator<AccessStateDevice> {
+
+      this.walks++;
+
+      return super.values();
+    }
+  })(store.snapshot().devices);
+
+  const state: AccessState = { ...store.snapshot(), devices };
+  const first = selector(state);
+  const walked = devices.walks;
+
+  assert.ok(walked > 0, "the first answer walks the devices");
+
+  // A dispatch that moved none of the three, the controller document advancing alone among them, answers the same array without a walk.
+  assert.equal(selector({ ...state, controller: null }), first);
+  assert.equal(devices.walks, walked, "a state carrying the same devices, doors and root must not be walked again");
+
+  // Each of the three moving on its own is a walk, the root among them, and an unchanged membership still hands back the same array.
+  assert.equal(selector({ ...state, root: null }), first);
+  assert.ok(devices.walks > walked, "a root that moved must be walked again");
+
+  const rewalked = devices.walks;
+
+  assert.equal(selector({ ...state, doors: new Map(state.doors), root: null }), first);
+  assert.ok(devices.walks > rewalked, "doors that moved must be walked again");
 });
 
 test("a malformed device record reaches classification rather than crashing discovery", () => {
 
   const store = createStateStore({});
-  const selector = createMembershipIdsSelector();
+  const selector = createMembershipSelector();
 
   // One record arrives carrying no capabilities array at all and another a device type this plugin has never heard of, both managed, beside an unmanaged control
   // that membership must leave out.
@@ -174,9 +223,7 @@ test("a malformed device record reaches classification rather than crashing disc
   assert.ok(unknown);
 
   // Membership gates on managedness, not on capability, so both stay in the identity list and reach the classification gate.
-  const ids = selector(state);
-
-  assert.deepEqual([...ids], [ "malformed", "unknown" ]);
+  assert.deepEqual(entryIds(selector(state)), [ "malformed", "unknown" ]);
 
   // The classification answers false rather than throwing, which is the path that reaches the unsupported-device log instead of crashing.
   assert.equal(isSupportedAccessDevice(malformed), false);
@@ -193,7 +240,7 @@ test("classification follows the capability, not the device type", () => {
   const record = store.snapshot().devices.get("device1");
 
   assert.ok(record);
-  assert.deepEqual([...createMembershipIdsSelector()(store.snapshot())], ["device1"]);
+  assert.deepEqual(entryIds(createMembershipSelector()(store.snapshot())), ["device1"]);
   assert.equal(isSupportedAccessDevice(record), true);
 });
 
@@ -212,55 +259,74 @@ test("a reader that drives no door of its own is still hardware this plugin proj
   assert.equal(isSupportedAccessDevice(record), true);
 
   // Membership must account for it too, or the classification would be answering about a device discovery never reaches.
-  assert.deepEqual([...createMembershipIdsSelector()(store.snapshot())], ["device1"]);
+  assert.deepEqual(entryIds(createMembershipSelector()(store.snapshot())), ["device1"]);
 });
 
-test("an Enterprise hub is represented by its ports rather than itself", () => {
+/* One port a hub binds to a door, as a captured record carries it: the port as the extension's source and the door as its target, under an extension identity of
+ * the arm's own so two hubs in one topology never share one. A binding naming no door is the port a hub driving fewer doors than it has ports leaves unbound.
+ */
+function portBinding(deviceId: string, port: string, doorId?: string, name?: string): NonNullable<AccessStateDevice["extensions"]>[number] {
 
-  const store = createStateStore({});
-  const selector = createMembershipIdsSelector();
+  return { ...gatePort({ deviceId, doorId: doorId ?? "", name, port }), ...((doorId === undefined) && { target_value: undefined }),
+    unique_id: deviceId + "-" + port } as unknown as NonNullable<AccessStateDevice["extensions"]>[number];
+}
 
-  applyTopology(store, [hubRecord({
+test("membership answers each hub by the doors it drives - none, one, or several - and leaves out a multi-door hub binding no port", () => {
 
-    device_type: "UAH-Ent",
-    display_model: "UA Hub Enterprise",
-    extensions: [{
+  const door = { location_type: "door", name: "Door", unique_id: "door1" } as unknown as AccessStateDoor;
+  const doors: AccessState["doors"] = new Map([ [ "door1", door ], [ "door2", { ...door, unique_id: "door2" } ] ]);
+  const root = { unique_id: ROOT_ID } as unknown as AccessState["root"];
+  const gate = (extensions: Record<string, unknown>[]): AccessStateDevice => hubRecord({ device_type: "UGT", extensions, location_id: ROOT_ID });
 
-      device_id: "device1",
-      extension_name: "port_setting",
-      source_id: "port1",
-      target_config: [],
-      target_name: "Front Door",
-      target_type: "door",
-      target_value: "door1",
-      unique_id: "port-unique-1"
-    }],
-    location_id: ROOT_ID,
-    unique_id: "device1"
-  })]);
+  // Anything that is not a hub is a member as it stands, and so is a hub driving exactly one door, whether through its location or through one bound port.
+  assert.equal(membershipVerdict(readerRecord({ location_id: ROOT_ID }), { doors, root }), "member");
+  assert.equal(membershipVerdict(hubRecord({ location_id: "door1" }), { doors, root }), "member");
+  assert.equal(membershipVerdict(gate([ portBinding("device1", "port1"), portBinding("device1", "port2", "door2") ]), { doors, root }), "member");
 
-  const ids = selector(store.snapshot());
+  // Two ports bound to one door are still one door.
+  assert.equal(membershipVerdict(hubRecord({ device_type: "UAH-Ent", extensions: [ portBinding("device1", "port1", "door1"), portBinding("device1", "port2", "door1") ],
+    location_id: ROOT_ID }), { doors, root }), "member");
 
-  // The building-hosted parent answers through its ports alone, so its own identity must not appear while the port's must.
-  assert.ok(!ids.includes("device1"), "the building-hosted Enterprise parent must be excluded from membership");
-  assert.ok(ids.includes("port-unique-1"), "each Enterprise port must be a member in its own right");
+  // A hub driving two doors or more is split, its doors being the members, and a hub driving none is left out until Access assigns it one.
+  assert.equal(membershipVerdict(gate([ portBinding("device1", "port1", "door1"), portBinding("device1", "port2", "door2") ]), { doors, root }), "split");
+  assert.equal(membershipVerdict(hubRecord({ location_id: ROOT_ID }), { doors, root }), "noDoor");
+
+  /* A multi-door model binding no port is left out even where it stands at a door. With no root the connection reached no topology census, so its doors are unseen
+   * rather than unassigned; with a root its record is the topology's own, which binds none of its ports because Access assigned it no door.
+   */
+  for(const location of [ ROOT_ID, "door1" ]) {
+
+    for(const model of [ "UGT", "URET", "UAH-Ent" ]) {
+
+      const record = hubRecord({ device_type: model, location_id: location });
+
+      assert.equal(membershipVerdict(record, { doors, root: null }), "noPortBinding", model + " at " + location + " with no topology census");
+      assert.equal(membershipVerdict(record, { doors, root }), "noDoor", model + " at " + location + " in a topology");
+      assert.equal(membershipVerdict({ ...record, extensions: [portBinding("device1", "port1")] }, { doors, root }), "noDoor",
+        model + " binding none of the ports it carries");
+    }
+  }
+
+  // A single-door model binding no port drives the door it stands at, with no topology census as with one.
+  assert.equal(membershipVerdict(coreRecord({ device_type: "UA-Hub-Door-Mini" }), { doors, root: null }), "member");
+  assert.equal(membershipVerdict(coreRecord({ device_type: "UA-ULTRA" }), { doors, root }), "member");
 });
 
 test("the membership statement names exactly the devices this plugin projects, and the record lookup resolves each of them", () => {
 
   const store = createStateStore({});
 
-  /* Records of which only some are devices this plugin projects: a building-hosted Enterprise hub, which answers through its one port rather than itself;
-   * a plain managed hub carrying its own identity; an unmanaged record; and a managed record the census established no hardware identity for. The last of those
-   * is the fixture a membership statement that dropped the hardware-identity half of its narrowing fails, because every consumer downstream composes an identity
-   * for whatever the walk yields.
+  /* Records of which only some are devices this plugin projects: an Enterprise hub driving two doors, which answers through those doors rather than itself; a plain
+   * managed hub carrying its own identity; an unmanaged record; and a managed record the census established no hardware identity for. The last of those is the
+   * fixture a membership statement that dropped the hardware-identity half of its narrowing fails, because every consumer downstream composes an identity for
+   * whatever the walk yields.
    */
   const enterprise = hubRecord({
 
     device_type: "UAH-Ent",
     display_model: "UA Hub Enterprise",
-    extensions: [{ device_id: "device1", extension_name: "port_setting", source_id: "port1", target_config: [], target_name: "Front Door", target_type: "door",
-      target_value: "door1", unique_id: "port-unique-1" }],
+    extensions: [ { device_id: "device1", extension_name: "port_setting", source_id: "port1", target_config: [], target_name: "Front Door", target_type: "door",
+      target_value: "door1", unique_id: "port-unique-1" }, portBinding("device1", "port2", "door2", "Back Door") ],
     location_id: ROOT_ID,
     unique_id: "device1"
   });
@@ -268,10 +334,10 @@ test("the membership statement names exactly the devices this plugin projects, a
   const unmanaged = { capabilities: ["is_hub"], device_type: "UAH", is_managed: false, mac: "aabbccddee03", name: "Unmanaged", unique_id: "unmanaged" };
   const unaddressed = { capabilities: ["is_hub"], device_type: "UAH", is_managed: true, name: "Unaddressed Hub", unique_id: "device3" };
 
-  applyTopology(store, [ enterprise, plainHub, unmanaged, unaddressed ]);
+  applyTopology(store, [ enterprise, plainHub, unmanaged, unaddressed ], [ "door1", "door2" ]);
 
-  // The plain records first and the Enterprise ports after them, which is the order the walk reaches them in.
-  assert.deepEqual([...membershipRecords(store.snapshot())].map(device => device.unique_id), [ "device2", "port-unique-1" ]);
+  // The plain records first and the Enterprise hub's doors after them, which is the order the walk reaches them in.
+  assert.deepEqual([...membershipRecords(store.snapshot())].map(device => device.unique_id), [ "device2", "port-unique-1", "device1-port2" ]);
 
   const plain = deviceRecord("device2", store.snapshot());
   const port = deviceRecord("port-unique-1", store.snapshot());
@@ -279,32 +345,90 @@ test("the membership statement names exactly the devices this plugin projects, a
   assert.ok(plain, "a plain member must resolve to the record the devices map holds");
   assert.equal(plain.unique_id, "device2");
 
-  // The port's record lives in the expansion rather than in the devices map, which is the half a lookup reading the map alone answers nothing for. It carries its
+  // The door's record lives in the expansion rather than in the devices map, which is the half a lookup reading the map alone answers nothing for. It carries its
   // hub's MAC address and its own port key, which is exactly what makes the two halves of its identity.
-  assert.ok(port, "a port must resolve to the record the expansion synthesizes");
+  assert.ok(port, "a door must resolve to the record the expansion synthesizes");
   assert.equal(port.source_id, "port1");
   assert.equal(port.mac, "AABBCCDDEE01");
   assert.equal(deviceRecord("nothing-here", store.snapshot()), undefined, "an identity the state holds nothing under must resolve to nothing");
 
   // The library memoizes the expansion against the hub record it was built from, so churn on an unrelated record hands back the identical port object and the
   // status feed's per-device observation stays asleep through it.
-  applyTopology(store, [ enterprise, hubRecord({ firmware: "v2.0.0", mac: "aabbccddee02", unique_id: "device2" }), unmanaged, unaddressed ]);
+  applyTopology(store, [ enterprise, hubRecord({ firmware: "v2.0.0", mac: "aabbccddee02", unique_id: "device2" }), unmanaged, unaddressed ], [ "door1", "door2" ]);
 
-  assert.equal(deviceRecord("port-unique-1", store.snapshot()), port, "a port's record must survive churn that leaves its own hub's record untouched");
+  assert.equal(deviceRecord("port-unique-1", store.snapshot()), port, "a door's record must survive churn that leaves its own hub's record untouched");
 
-  // A change to the hub's own record mints its ports afresh, which is what wakes an observer that has something new to read.
-  applyTopology(store, [ { ...enterprise, name: "Renamed Enterprise Hub" }, plainHub, unmanaged, unaddressed ]);
+  // A change to the hub's own record mints its doors afresh, which is what wakes an observer that has something new to read.
+  applyTopology(store, [ { ...enterprise, name: "Renamed Enterprise Hub" }, plainHub, unmanaged, unaddressed ], [ "door1", "door2" ]);
 
-  assert.notEqual(deviceRecord("port-unique-1", store.snapshot()), port, "a change to the hub's own record must mint its ports afresh");
+  assert.notEqual(deviceRecord("port-unique-1", store.snapshot()), port, "a change to the hub's own record must mint its doors afresh");
 });
 
-test("entPortSuffix identifies an Enterprise port and nothing else", () => {
+test("every door of a multi-door hub is identified by its hub and its port and titled by its door, whole or split, and every other hub by its plain serial", () => {
 
-  assert.equal(entPortSuffix({ device_type: "UAH-Ent", source_id: "port1" } as AccessStateDevice), "-PORT1");
+  const store = createStateStore({});
 
-  // A non-Enterprise record carrying a source_id must answer nothing, which is the arm a formula missing its device-type gate fails.
-  assert.equal(entPortSuffix({ device_type: "UAH", source_id: "port1" } as AccessStateDevice), "");
-  assert.equal(entPortSuffix({ device_type: "UAH-Ent" } as AccessStateDevice), "");
+  applyTopology(store, [
+
+    hubRecord({ display_model: "UA Hub", mac: "aabbccddee01", name: "Hub", unique_id: "uah" }),
+    hubRecord({ device_type: "UA-Hub-Door-Mini", display_model: "UA Hub Door Mini", extensions: [portBinding("mini", "port1", "door1")], mac: "aabbccddee02",
+      name: "Mini", unique_id: "mini" }),
+    hubRecord({ device_type: "UA-ULTRA", display_model: "UA Ultra", extensions: [portBinding("ultra", "port1", "door1")], mac: "aabbccddee03", name: "Ultra",
+      unique_id: "ultra" }),
+    hubRecord({ device_type: "UGT", display_model: "UA Gate", extensions: gatePorts({ deviceId: "gate", pedestrian: { name: "Walkway", unique_id: "door3" },
+      vehicle: { name: "Driveway", unique_id: "door2" } }), location_id: ROOT_ID, mac: "aabbccddee04", name: "Gate", unique_id: "gate" }),
+    hubRecord({ device_type: "UGT", display_model: "UA Gate", extensions: [ portBinding("lone", "port1"), portBinding("lone", "port2", "door4", "Garden") ],
+      location_id: ROOT_ID, mac: "aabbccddee05", name: "Lone Gate", unique_id: "lone" }),
+    hubRecord({ device_type: "UGT", display_model: "UA Gate", extensions: [ portBinding("drive", "port1", "door5", "Lane"), portBinding("drive", "port2") ],
+      location_id: ROOT_ID, mac: "aabbccddee06", name: "Drive Gate", unique_id: "drive" }),
+    hubRecord({ device_type: "URET", display_model: "UA Retrofit Hub 2", extensions: [ portBinding("retrofit", "port1", "door6", "Shed"),
+      portBinding("retrofit", "port2") ], location_id: ROOT_ID, mac: "aabbccddee07", name: "Retrofit", unique_id: "retrofit" }),
+    hubRecord({ device_type: "UAH-Ent", display_model: "UA Hub Enterprise", extensions: [ portBinding("ent", "port3", "door7", "Lobby"),
+      portBinding("ent", "port5", "door8", "Dock") ], location_id: ROOT_ID, mac: "aabbccddee08", name: "Enterprise", unique_id: "ent" })
+  ], [ "door1", "door2", "door3", "door4", "door5", "door6", "door7", "door8" ]);
+
+  const presented = [...membershipRecords(store.snapshot())].map(device => [ device.unique_id, deviceSerial(device), deviceDisplayName(device).name,
+    deviceModel(device) ]);
+
+  // Single-door hardware keeps its plain serial whatever its record binds, and every door of a multi-door model carries its port, whole or split, under its door's
+  // name and its hub's model with the port beside it.
+  assert.deepEqual(presented, [
+
+    [ "uah", "AABBCCDDEE01", "Hub", "UA Hub" ],
+    [ "mini", "AABBCCDDEE02", "Mini", "UA Hub Door Mini" ],
+    [ "ultra", "AABBCCDDEE03", "Ultra", "UA Ultra" ],
+    [ "lone", "AABBCCDDEE05-PORT2", "Garden", "UA Gate Port2" ],
+    [ "drive", "AABBCCDDEE06-PORT1", "Lane", "UA Gate Port1" ],
+    [ "retrofit", "AABBCCDDEE07-PORT1", "Shed", "UA Retrofit Hub 2 Port1" ],
+    [ "ext-port1", "AABBCCDDEE04-PORT1", "Driveway", "UA Gate Port1" ],
+    [ "ext-port2", "AABBCCDDEE04-PORT2", "Walkway", "UA Gate Port2" ],
+    [ "ent-port3", "AABBCCDDEE08-PORT3", "Lobby", "UA Hub Enterprise Port3" ],
+    [ "ent-port5", "AABBCCDDEE08-PORT5", "Dock", "UA Hub Enterprise Port5" ]
+  ]);
+
+  // No door of a UA Gate seeds the identity the whole gate's accessory was minted under, one door or two.
+  assert.ok(presented.every(([ , identity ]) => !/^AABBCCDDEE0[456]$/.test(identity ?? "")), "a gate door must never present its hub's bare serial");
+
+  // The vehicle gate is the door on port 1, whole or split, and nothing else is.
+  assert.deepEqual([...membershipRecords(store.snapshot())].filter(device => isVehicleGate(device)).map(device => device.unique_id), [ "drive", "ext-port1" ]);
+  assert.equal(multiDoorPort(hubRecord({ device_type: "UAH" })), undefined, "a single-door hub stands for no port");
+
+  // A connection reaching the official API alone carries no port bindings: single-door hardware keeps the serial it carries with a topology, and a multi-door hub is
+  // left out, even placed at a door.
+  const census = createStateStore({});
+
+  census.applyCensus({
+
+    devices: [ coreRecord({ device_type: "UA-Hub-Door-Mini", mac: "aabbccddee02", unique_id: "mini" }), coreRecord({ device_type: "UA-ULTRA", mac: "aabbccddee03",
+      unique_id: "ultra" }), coreRecord({ mac: "aabbccddee01", unique_id: "uah" }), coreRecord({ device_type: "UGT", location_id: ROOT_ID, mac: "aabbccddee04",
+      unique_id: "gate" }), coreRecord({ device_type: "URET", mac: "aabbccddee07", unique_id: "retrofit" }) ],
+    doorStates: [],
+    doors: [{ full_name: "Door door1", location_type: "door", name: "Door door1", unique_id: "door1", up_id: "floor1" }]
+  });
+
+  assert.deepEqual([...membershipRecords(census.snapshot())].map(device => [ device.unique_id, deviceSerial(device) ]),
+    [ [ "mini", "AABBCCDDEE02" ], [ "ultra", "AABBCCDDEE03" ], [ "uah", "AABBCCDDEE01" ] ]);
+  assert.equal(membershipVerdict(coreRecord({ device_type: "UGT", location_id: ROOT_ID }), census.snapshot()), "noPortBinding");
 });
 
 test("officialDeviceModel names every hub type the feature options scope on", () => {
@@ -314,6 +438,9 @@ test("officialDeviceModel names every hub type the feature options scope on", ()
   assert.equal(officialDeviceModel("UA-ULTRA"), "UA Ultra");
   assert.equal(officialDeviceModel("UA-Hub-Door-Mini"), "UA Hub Door Mini");
   assert.equal(officialDeviceModel("UGT"), "UA Gate");
+
+  // The UA Retrofit Hub is keyed by the type alias the Access device definition gives it.
+  assert.equal(officialDeviceModel("URET"), "UA Retrofit Hub 2");
 });
 
 test("officialDeviceModel answers an unmapped type with the type itself", () => {
@@ -832,6 +959,15 @@ test("doorbellReaderId resolves a hub to the reader carrying its call surface an
     readerRecord({ capabilities: [ "is_reader", "remote_view" ], connected_uah_id: "device1", mac: "aabbccddee03", unique_id: "reader2" }) ]);
 
   assert.equal(doorbellReaderId({ devices: store.snapshot().devices.values(), hubId: "device1" }), "reader1");
+
+  // One door of a hub driving several asks for the reader placed at its own door, so a sibling door's reader on the same hub never answers for it.
+  applyTopology(store, [ hubRecord({ connected_uah_id: "" }), readerRecord({ capabilities: [ "is_reader", "remote_view" ], connected_uah_id: "device1",
+    location_id: "door1" }), readerRecord({ capabilities: [ "is_reader", "remote_view" ], connected_uah_id: "device1", location_id: "door2", mac: "aabbccddee03",
+    unique_id: "reader2" }) ], [ "door1", "door2" ]);
+
+  assert.equal(doorbellReaderId({ devices: store.snapshot().devices.values(), doorId: "door2", hubId: "device1" }), "reader2");
+  assert.equal(doorbellReaderId({ devices: store.snapshot().devices.values(), doorId: "door1", hubId: "device1" }), "reader1");
+  assert.equal(doorbellReaderId({ devices: store.snapshot().devices.values(), doorId: "door3", hubId: "device1" }), null);
 });
 
 test("serialForm lands every identity spelling on the decorated convention", () => {
@@ -844,8 +980,8 @@ test("serialForm lands every identity spelling on the decorated convention", () 
   assert.equal(serialForm("AABBCCDDEEFF"), "AABBCCDDEEFF");
   assert.equal(serialForm(""), "");
 
-  // The composed device form: the record's normalized identity with the Enterprise port suffix where one applies - the exact spelling the webUI server decorates
-  // its device lists with.
+  // The composed device form: the record's normalized identity with its door's port suffix where one applies - the exact spelling the webUI server decorates its
+  // device lists with.
   assert.equal(deviceSerial({ device_type: "UAH-Ent", mac: "aa:bb:cc:dd:ee:ff", source_id: "port1" } as AccessStateDevice & { mac: string }), "AABBCCDDEEFF-PORT1");
   assert.equal(deviceSerial({ device_type: "UAH", mac: "aa:bb:cc:dd:ee:ff" } as AccessStateDevice & { mac: string }), "AABBCCDDEEFF");
 });
@@ -854,9 +990,8 @@ test("projectedRecords narrows membership to what this plugin can project", () =
 
   const store = createStateStore({});
 
-  // A plain hub, a building-hosted Enterprise hub whose single port the expansion synthesizes, a managed record carrying no capability this plugin projects, and
-  // a managed record with no hardware identity. Membership yields the plain and unsupported records followed by the Enterprise port; projection drops the one it
-  // cannot project.
+  // A plain hub, an Enterprise hub placed at the building and driving one door, which is a member as itself, a managed record carrying no capability this plugin
+  // projects, and a managed record with no hardware identity. Membership yields every addressed record; projection drops the one it cannot project.
   applyTopology(store, [
 
     { alias: "", capabilities: ["is_hub"], device_type: "UAH", is_managed: true, mac: "aabbccddee01", name: "Plain Hub", unique_id: "plain" },
@@ -879,8 +1014,29 @@ test("projectedRecords narrows membership to what this plugin can project", () =
 
   const state = store.snapshot();
 
-  assert.deepEqual([...membershipRecords(state)].map(device => device.unique_id), [ "plain", "unsupported", "entPort1" ]);
-  assert.deepEqual([...projectedRecords(state)].map(device => device.unique_id), [ "plain", "entPort1" ], "the record this plugin cannot project is not projected");
+  assert.deepEqual([...membershipRecords(state)].map(device => device.unique_id), [ "plain", "ent", "unsupported" ]);
+  assert.deepEqual([...projectedRecords(state)].map(device => device.unique_id), [ "plain", "ent" ], "the record this plugin cannot project is not projected");
+});
+
+test("recordByIdentity names a record by the identity it composes, so a door is named by its own record and never by its hub's", () => {
+
+  const store = createStateStore({});
+
+  const gate = hubRecord({ device_type: "UGT", display_model: "UA Gate", extensions: gatePorts({ pedestrian: { name: "Walkway", unique_id: "door3" },
+    vehicle: { name: "Driveway", unique_id: "door2" } }), location_id: ROOT_ID, name: "Gate" });
+
+  applyTopology(store, [gate], [ "door1", "door2", "door3" ]);
+
+  const records = [ ...store.snapshot().devices.values(), ...membershipRecords(store.snapshot()) ];
+
+  // Every spelling of a door's identity names that door's own record, and the hub's bare serial names the whole hub's.
+  assert.equal(recordByIdentity("aabbccddee01-port2", records)?.unique_id, "ext-port2");
+  assert.equal(recordByIdentity("AABBCCDDEE01-PORT1", records)?.unique_id, "ext-port1");
+  assert.equal(recordByIdentity("aa:bb:cc:dd:ee:01", records)?.unique_id, "device1");
+
+  // A door whose record has gone is named by nothing, where a read by its hardware alone would name its hub.
+  assert.equal(recordByIdentity("AABBCCDDEE01-PORT3", records), undefined);
+  assert.equal(recordByMac("AABBCCDDEE01", records)?.unique_id, "device1");
 });
 
 test("recordByMac resolves a record from any spelling of its address and matches nothing that has none", () => {
@@ -898,77 +1054,6 @@ test("recordByMac resolves a record from any spelling of its address and matches
   assert.equal(recordByMac("aabbccddee02", records), other, "the first record naming the hardware answers, not merely the first record");
   assert.equal(recordByMac("aa:bb:cc:dd:ee:99", records), undefined);
   assert.equal(recordByMac("aa:bb:cc:dd:ee:01", []), undefined);
-});
-
-// A minimal topology door for the discovery heuristic, which reads a door's identity and name and nothing else.
-function stateDoor(uniqueId: string, name: string): AccessStateDoor {
-
-  return { name, unique_id: uniqueId } as unknown as AccessStateDoor;
-}
-
-// A record for the discovery heuristic carrying the bindings an arm names, with whatever else that arm cares about layered over them.
-function gateDevice(extensions: Record<string, unknown>[], overrides: Record<string, unknown> = {}): AccessStateDevice {
-
-  return { extensions, ...overrides } as unknown as AccessStateDevice;
-}
-
-// One port's binding to a door, with its relay key where the record carries one and with nothing but the port and the door where it does not.
-function portOn(port: string, doorId: string, relayKey?: string): Record<string, unknown> {
-
-  return gatePort({ doorId, name: "Test Door", port, relayKey });
-}
-
-test("discoverDoorLocations resolves the main door through each strategy in order", () => {
-
-  const doors = [ stateDoor("door1", "Utility"), stateDoor("door2", "Main Entrance") ];
-
-  /* Strategy 3: a bound door wins outright, whatever the names say, and a bound door the topology lacks takes no role, so the names answer in its place. The numbers
-   * follow the strategies in discoverDoorLocations, and the held door (Strategy 1), the port binding (Strategy 2) and the controller's location binding (Strategy 4)
-   * have arms of their own in the tests below.
-   */
-  assert.deepEqual(discoverDoorLocations({ device: { door: { unique_id: "door1" } } as unknown as AccessStateDevice, doors, sideDoorEligible: false }),
-    { basis: "guess", mainDoorLocationId: "door1" });
-  assert.deepEqual(discoverDoorLocations({ device: { door: { unique_id: "door9" } } as unknown as AccessStateDevice, doors, sideDoorEligible: false }),
-    { basis: "guess", mainDoorLocationId: "door2" });
-
-  // Strategy 5: an unbound device resolves the door whose name reads as the main entrance.
-  assert.deepEqual(discoverDoorLocations({ device: {} as AccessStateDevice, doors, sideDoorEligible: false }), { basis: "guess", mainDoorLocationId: "door2" });
-
-  // Strategy 6: with no name matching either way, the first door answers.
-  assert.deepEqual(discoverDoorLocations({ device: {} as AccessStateDevice, doors: [ stateDoor("door1", "Alpha"), stateDoor("door2", "Beta") ],
-    sideDoorEligible: false }), { basis: "guess", mainDoorLocationId: "door1" });
-});
-
-test("discoverDoorLocations resolves the side door through each strategy in order", () => {
-
-  // Strategy 2: the door port 2 is bound to answers directly. The held door (Strategy 1) has arms of its own in the tests below.
-  const extended = gateDevice([ portOn("port1", "door1"), portOn("port2", "door7") ], { door: { unique_id: "door1" } });
-
-  assert.deepEqual(discoverDoorLocations({ device: extended, doors: [ stateDoor("door1", "Gate"), stateDoor("door7", "Lobby") ], sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "door1", sideDoorLocationId: "door7" });
-
-  // Strategy 3: without a binding, a door whose name reads as the side answers - and never the main door itself.
-  assert.deepEqual(discoverDoorLocations({ device: {} as AccessStateDevice, doors: [ stateDoor("door1", "Main Gate"), stateDoor("door2", "Pedestrian Gate") ],
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "door1", sideDoorLocationId: "door2" });
-
-  // Strategy 4: with exactly two doors and no side name, the door that is not the main one answers.
-  assert.deepEqual(discoverDoorLocations({ device: {} as AccessStateDevice, doors: [ stateDoor("door1", "Alpha"), stateDoor("door2", "Beta") ],
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "door1", sideDoorLocationId: "door2" });
-});
-
-test("discoverDoorLocations computes a side door only where one is in scope", () => {
-
-  /* The fixture deliberately contains a door that genuinely qualifies as the side door, so an extraction that never computes a side door at all and a correct
-   * gate cannot pass the same pair: eligible answers the side door, ineligible answers none, and only a real gate satisfies both.
-   */
-  const doors = [ stateDoor("door1", "Main Gate"), stateDoor("door2", "Pedestrian Gate") ];
-
-  const eligible = discoverDoorLocations({ device: {} as AccessStateDevice, doors, sideDoorEligible: true });
-  const ineligible = discoverDoorLocations({ device: {} as AccessStateDevice, doors, sideDoorEligible: false });
-
-  assert.equal(eligible.sideDoorLocationId, "door2", "the side arm must find the qualifying door when it is in scope");
-  assert.equal(ineligible.sideDoorLocationId, undefined, "the side arm must compute nothing when it is out of scope");
-  assert.equal(ineligible.mainDoorLocationId, "door1", "the main resolution stands regardless of the side arm");
 });
 
 /* An Ultra whose record carries the multiplex, in whichever mode, alongside the port row the library keys its position family on. An arm hands `[]` for the rows to
@@ -995,9 +1080,18 @@ test("dpsSensorEligible answers each hardware family from its own evidence", () 
   const withDps = { dps: "close", location_id: "door1" } as AccessDoorStateEntry;
   const withoutDps = { location_id: "door1" } as AccessDoorStateEntry;
 
-  // The UA Gate refuses regardless of the entry - two contrasting entries are what prove the regardless-of-entry claim.
-  assert.equal(dpsSensorEligible({ device: hubRecord({ device_type: "UGT" }), entry: withDps }), false);
-  assert.equal(dpsSensorEligible({ device: hubRecord({ device_type: "UGT" }), entry: withoutDps }), false);
+  /* A UA Gate's vehicle gate accepts regardless of the entry, whole or split - two contrasting entries are what prove the regardless-of-entry claim - and its
+   * pedestrian door answers from its own entry like every other door.
+   */
+  const vehicle = hubRecord({ device_type: "UGT", extensions: [gatePort({ doorId: "door1", port: "port1" })] });
+  const pedestrian = hubRecord({ device_type: "UGT", source_id: "port2" });
+
+  assert.equal(dpsSensorEligible({ device: vehicle, entry: withDps }), true);
+  assert.equal(dpsSensorEligible({ device: vehicle, entry: withoutDps }), true);
+  assert.equal(dpsSensorEligible({ device: hubRecord({ device_type: "UGT", source_id: "port1" }), entry: undefined }), true);
+  assert.equal(dpsSensorEligible({ device: pedestrian, entry: withDps }), true);
+  assert.equal(dpsSensorEligible({ device: pedestrian, entry: withoutDps }), false);
+  assert.equal(dpsSensorEligible({ device: pedestrian, entry: { dps: "none", location_id: "door1" } }), false);
 
   // The Ultra answers from its input multiplex in both directions, never from the entry: a request-to-exit input refuses even beside dps evidence, and a
   // door-position input accepts even before the entry establishes anything.
@@ -1237,437 +1331,6 @@ test("a UA Ultra whose record establishes no duty answers its position eligibili
   assert.equal(dpsSensorEligible({ device: multiplexed("dps", []), entry: unwired }), false);
 });
 
-test("discoverDoorLocations ranks the controller's own live binding above the name heuristics", () => {
-
-  const doors = [ stateDoor("door1", "Side Gate"), stateDoor("door2", "Utility") ];
-
-  // The embedded door member wins over every fallback below it, as the binding the topology document states about this device directly, and only a published port
-  // binding outranks it.
-  assert.deepEqual(discoverDoorLocations({ device: { door: { unique_id: "d1" }, location_id: "d2" } as unknown as AccessStateDevice,
-    doors: [ stateDoor("d1", "Alpha"), stateDoor("d2", "Beta") ], sideDoorEligible: false }), { basis: "guess", mainDoorLocationId: "d1" });
-
-  // A record carrying no embedded door resolves through the location the controller binds it to, which both censuses carry.
-  assert.deepEqual(discoverDoorLocations({ device: { location_id: "door2" } as AccessStateDevice, doors, sideDoorEligible: false }),
-    { basis: "guess", mainDoorLocationId: "door2" });
-
-  // A binding naming no door we were handed falls through to the name heuristics, as a record with no binding does.
-  assert.deepEqual(discoverDoorLocations({ device: { location_id: "elsewhere" } as AccessStateDevice, doors: [ stateDoor("door1", "Utility"),
-    stateDoor("door2", "Main Entrance") ], sideDoorEligible: false }), { basis: "guess", mainDoorLocationId: "door2" });
-
-  /* The two picks move together: the side arm excludes whatever the main arm chose, so a main door resolved from the live binding rather than from a name shifts
-   * the side pick with it. Asserting the pair is what makes that coupling a stated outcome rather than an incidental one.
-   */
-  assert.deepEqual(discoverDoorLocations({ device: { location_id: "door2" } as AccessStateDevice, doors, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "door2", sideDoorLocationId: "door1" });
-});
-
-test("discoverDoorLocations ranks a port binding above every fallback, whichever order the controller delivered the bindings in", () => {
-
-  const doors = [ stateDoor("door1", "Main Gate"), stateDoor("door2", "Pedestrian Gate"), stateDoor("doorA", "Alpha"), stateDoor("doorB", "Beta"),
-    stateDoor("doorC", "Gamma") ];
-
-  /* A record whose every fallback points somewhere else: its embedded door member names door1, its location names door2, and the topology carries a door named like a
-   * main gate and a door named like a side one. Only the published bindings answer with doorA and doorB, so nothing but the bindings can produce this pair.
-   */
-  const bound = (extensions: Record<string, unknown>[]): AccessStateDevice => gateDevice(extensions, { door: { unique_id: "door1" }, location_id: "door2" });
-  const mainPort = portOn("port1", "doorA", GATE_OPERATOR_RELAY);
-  const sidePort = portOn("port2", "doorB", GATE_DOOR_LOCK_RELAY);
-
-  assert.deepEqual(discoverDoorLocations({ device: bound([ mainPort, sidePort ]), doors, sideDoorEligible: true }),
-    { basis: "binding", mainDoorLocationId: "doorA", sideDoorLocationId: "doorB" });
-  assert.deepEqual(discoverDoorLocations({ device: bound([ mainPort, sidePort ]), doors, sideDoorEligible: false }),
-    { basis: "binding", mainDoorLocationId: "doorA" }, "the side door's preference leaves the basis and the main role where they were");
-
-  // The controller delivers its bindings in whatever order it likes, so the ports name the roles rather than the positions do.
-  assert.deepEqual(discoverDoorLocations({ device: bound([ sidePort, mainPort ]), doors, sideDoorEligible: true }),
-    { basis: "binding", mainDoorLocationId: "doorA", sideDoorLocationId: "doorB" });
-
-  // The name the controller wrote beside a binding decides nothing, so a name reading as the other role changes neither.
-  assert.deepEqual(discoverDoorLocations({ device: bound([ gatePort({ doorId: "doorA", name: "oper2", port: "port1", relayKey: GATE_OPERATOR_RELAY }),
-    gatePort({ doorId: "doorB", name: "oper1", port: "port2", relayKey: GATE_DOOR_LOCK_RELAY }) ]), doors, sideDoorEligible: true }),
-  { basis: "binding", mainDoorLocationId: "doorA", sideDoorLocationId: "doorB" });
-
-  // A third binding beside port 1 and port 2 decides nothing, wherever the controller delivered it and whatever relay it names.
-  const thirdPort = portOn("port3", "doorC", "output_aux_relay");
-
-  for(const extensions of [ [ mainPort, sidePort, thirdPort ], [ thirdPort, sidePort, mainPort ] ]) {
-
-    assert.deepEqual(discoverDoorLocations({ device: bound(extensions), doors, sideDoorEligible: true }),
-      { basis: "binding", mainDoorLocationId: "doorA", sideDoorLocationId: "doorB" });
-  }
-
-  /* A record binding port 2 alone names its side door, and that door is the only one the arms below the ports can choose among, so the main door stands vacant rather
-   * than leaving the record for the embedded member it binds nothing to. Port 1 alone answers the other way round, with nothing left to name a side door.
-   */
-  assert.deepEqual(discoverDoorLocations({ device: bound([sidePort]), doors, sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "doorB" });
-  assert.deepEqual(discoverDoorLocations({ device: bound([mainPort]), doors, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "doorA" });
-
-  // A binding naming no port identifies no role, whatever name stands beside it, so the door it binds answers the main role through the arms below the ports.
-  assert.deepEqual(discoverDoorLocations({ device: bound([gatePort({ doorId: "doorA", name: "oper2" })]), doors, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "doorA" });
-
-  /* Two bindings on neither port identify no role, so the doors keep topology order in both delivery orders. The topology lists doorB first here, so a rule taking the
-   * main door from the first binding delivered would answer doorA in one order, where this answers doorB in both.
-   */
-  const ordered = [ stateDoor("doorB", "Beta"), stateDoor("doorA", "Alpha") ];
-  const unnamed = [ portOn("port3", "doorA"), portOn("port4", "doorB") ];
-
-  for(const extensions of [ unnamed, [...unnamed].reverse() ]) {
-
-    assert.deepEqual(discoverDoorLocations({ device: bound(extensions), doors: ordered, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "doorB", sideDoorLocationId: "doorA" });
-    assert.deepEqual(discoverDoorLocations({ device: bound(extensions), doors: ordered, sideDoorEligible: false }), { basis: "guess", mainDoorLocationId: "doorB" });
-  }
-});
-
-test("discoverDoorLocations chooses both roles among the doors a gate's record binds whenever it binds any of the topology's doors, in topology order", () => {
-
-  const binding = (name: string, doorId: string): Record<string, unknown> => gatePort({ doorId, name });
-
-  /* The topology lists another hub's door first, under a name the main arm matches, so that arm reading the whole topology would hand it the main role. The
-   * bindings carry the names of the doors they serve and no port, so neither identifies a role and the arms below the ports decide.
-   */
-  const doors = [ stateDoor("front", "Front Door"), stateDoor("gate", "Gate"), stateDoor("side", "Side Door") ];
-  const named = [ binding("Gate", "gate"), binding("Side Door", "side") ];
-
-  for(const [ order, extensions ] of [ [ "the gate's binding delivered first", named ], [ "the side door's binding delivered first", [...named].reverse() ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([...extensions]), doors, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "gate", sideDoorLocationId: "side" }, order);
-
-    // A location or an embedded door member naming the other hub's door decides nothing, where for a record binding no door either would take the main role.
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([...extensions], { location_id: "front" }), doors, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "gate", sideDoorLocationId: "side" }, order + ", the location naming the other hub's door");
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([...extensions], { door: { unique_id: "front" } }), doors, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "gate", sideDoorLocationId: "side" }, order + ", the embedded door naming the other hub's door");
-  }
-
-  // Another hub's door can read as a side door just as easily, and listed first it would take the side role from the side arm reading the whole topology.
-  const sideNamed = [ stateDoor("hub", "Side Gate Hub"), stateDoor("entrance", "Entrance Gate"), stateDoor("pedestrian", "Pedestrian Gate") ];
-
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ binding("Entrance Gate", "entrance"), binding("Pedestrian Gate", "pedestrian") ]), doors: sideNamed,
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "entrance", sideDoorLocationId: "pedestrian" }, "another hub's door named like a side door");
-
-  /* Names neither arm matches leave the first door and the two-door arm to decide, so the doors those arms read must keep topology order: doors taken in the order
-   * the bindings arrived would trade the roles whenever the controller reordered its delivery. Choosing among the bound doors is also what resolves a side door
-   * here at all, where the whole topology holds more than two doors and no side name.
-   */
-  const neutral = [ stateDoor("front", "Front Door"), stateDoor("alpha", "Alpha"), stateDoor("beta", "Beta") ];
-  const unnamed = [ binding("Alpha", "alpha"), binding("Beta", "beta") ];
-
-  for(const [ order, extensions ] of [ [ "Alpha's binding delivered first", unnamed ], [ "Beta's binding delivered first", [...unnamed].reverse() ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([...extensions]), doors: neutral, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "alpha", sideDoorLocationId: "beta" }, order);
-  }
-});
-
-test("discoverDoorLocations counts the doors a gate's record binds as topology doors, so only a record binding none of them reads the whole topology", () => {
-
-  const binding = (name: string, doorId: string): Record<string, unknown> => gatePort({ doorId, name });
-  const doors = [ stateDoor("front", "Front Door"), stateDoor("gate", "Gate"), stateDoor("side", "Side Door") ];
-
-  /* One binding to a topology door, two bindings to one door, a shape a gate driving one door from both of its operators may publish, and one binding beside a door the
-   * topology has not learned all bind one topology door. Each chooses among that door alone, so the other hub's door takes no role and no door is left for the side
-   * role...reading the whole topology here would hand the other hub's door the main role by its name.
-   */
-  const oneDoor = { extensions: [binding("Gate", "gate")] };
-  const sharedDoor = { extensions: [ binding("Gate Operator 1", "gate"), binding("Gate Operator 2", "gate") ] };
-  const absentDoor = { extensions: [ binding("Gate", "gate"), binding("Side Door", "elsewhere") ] };
-
-  for(const [ shape, record ] of [ [ "one binding", oneDoor ], [ "two bindings to one door", sharedDoor ],
-    [ "one binding to a door the topology lacks", absentDoor ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device: record as unknown as AccessStateDevice, doors, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "gate" }, shape);
-  }
-
-  // A record binding none of the topology's doors, whether through bindings naming unknown doors or through no bindings at all, guesses across the controller.
-  const noKnownDoor = { basis: "guess", mainDoorLocationId: "front", sideDoorLocationId: "side" };
-
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "elsewhere"), portOn("port2", "unknown") ]), doors, sideDoorEligible: true }),
-    noKnownDoor);
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors, sideDoorEligible: true }), noKnownDoor);
-});
-
-test("discoverDoorLocations says the bindings named the roles only when port 1 on its operator relay and port 2 on its door-lock relay name two different topology " +
-  "doors", () => {
-
-  const gateDoor = stateDoor("gate", "Alpha");
-  const sideDoor = stateDoor("side", "Beta");
-  const doors = [ gateDoor, sideDoor ];
-  const basisOf = (extensions: Record<string, unknown>[], sideDoorEligible: boolean): GateDoorLocations["basis"] => {
-
-    return discoverDoorLocations({ device: gateDevice(extensions), doors, sideDoorEligible }).basis;
-  };
-
-  // The captured shape names both roles, whichever door each port serves, and with no side door in scope the pair names the one role the answer carries as well.
-  const captured = gatePorts({ main: gateDoor, side: sideDoor });
-  const crossed = gatePorts({ main: sideDoor, side: gateDoor });
-
-  assert.equal(basisOf(captured, true), "binding", "the captured pair");
-  assert.equal(basisOf([...captured].reverse(), true), "binding", "the captured pair in the other order");
-  assert.equal(basisOf(crossed, true), "binding", "the pair over the doors the other way round");
-  assert.equal(basisOf(captured, false), "binding", "the captured pair with no side door in scope");
-  assert.equal(basisOf([ ...captured, portOn("port3", "gate", "output_aux_relay") ], true), "binding", "a third binding beside the pair");
-
-  // Each relay has to be the one its port is known by, so a port on any other relay, or the two relays traded between the ports, identifies nothing.
-  assert.equal(basisOf([ portOn("port1", "gate", "output_aux_relay"), portOn("port2", "side", GATE_DOOR_LOCK_RELAY) ], true), "guess", "port 1 on another relay");
-  assert.equal(basisOf([ portOn("port1", "gate", GATE_OPERATOR_RELAY), portOn("port2", "side", "output_aux_relay") ], true), "guess", "port 2 on another relay");
-  assert.equal(basisOf([ portOn("port1", "gate", GATE_DOOR_LOCK_RELAY), portOn("port2", "side", GATE_OPERATOR_RELAY) ], true), "guess", "the relays traded");
-
-  // Each door has to be one the topology carries, and the two have to differ.
-  assert.equal(basisOf([ portOn("port1", "elsewhere", GATE_OPERATOR_RELAY), portOn("port2", "side", GATE_DOOR_LOCK_RELAY) ], true), "guess", "port 1 on an unknown door");
-  assert.equal(basisOf([ portOn("port1", "gate", GATE_OPERATOR_RELAY), portOn("port2", "elsewhere", GATE_DOOR_LOCK_RELAY) ], true), "guess", "port 2 on an unknown door");
-  assert.equal(basisOf([ portOn("port1", "gate", GATE_OPERATOR_RELAY), portOn("port2", "gate", GATE_DOOR_LOCK_RELAY) ], true), "guess", "both ports on one door");
-
-  // Either port alone, ports carrying no relay data, bindings naming no port, and no bindings at all leave the roles a guess, with or without a side door in scope.
-  assert.equal(basisOf([portOn("port1", "gate", GATE_OPERATOR_RELAY)], true), "guess", "port 1 alone");
-  assert.equal(basisOf([portOn("port2", "side", GATE_DOOR_LOCK_RELAY)], true), "guess", "port 2 alone");
-  assert.equal(basisOf([ portOn("port1", "gate"), portOn("port2", "side") ], true), "guess", "a pair carrying no relay data");
-  assert.equal(basisOf([ gatePort({ doorId: "gate", name: "Gate" }), gatePort({ doorId: "side", name: "Side Door" }) ], true), "guess",
-    "bindings named after their doors");
-  assert.equal(basisOf([], false), "guess", "no bindings and no side door in scope");
-});
-
-test("discoverDoorLocations gives a door the topology lacks no role, and a port bound to one leaves its role vacant rather than leaving the record", () => {
-
-  const doors = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta") ];
-
-  // The embedded door falls through to the location, the next arm that names a door the topology carries.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([], { door: { unique_id: "unknown" }, location_id: "b" }), doors, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "b", sideDoorLocationId: "a" });
-
-  // Port 1 on an unknown door leaves the main role vacant, so the main lock has nothing to act on and refuses, with relay data or without it, and with the side role out
-  // of scope too.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "unknown"), portOn("port2", "b") ]), doors, sideDoorEligible: true }),
-    { basis: "guess", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "unknown", GATE_OPERATOR_RELAY), portOn("port2", "b", GATE_DOOR_LOCK_RELAY) ]), doors,
-    sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "unknown", GATE_OPERATOR_RELAY), portOn("port2", "b", GATE_DOOR_LOCK_RELAY) ]), doors,
-    sideDoorEligible: false }), { basis: "guess" });
-
-  // Port 2 on an unknown door leaves the side role empty the same way, and another hub's door named like a side door is no answer to it.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "a"), portOn("port2", "unknown") ]),
-    doors: [ stateDoor("a", "Alpha"), stateDoor("c", "Side Entrance") ], sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "a", GATE_OPERATOR_RELAY), portOn("port2", "unknown", GATE_DOOR_LOCK_RELAY) ]), doors,
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a" });
-
-  // A topology with no doors at all answers nothing whatever the record names, because every arm reads a door the topology carries.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn("port1", "a", GATE_OPERATOR_RELAY)], { door: { unique_id: "a" }, location_id: "a" }), doors: [],
-    sideDoorEligible: true }), { basis: "guess" });
-});
-
-test("discoverDoorLocations leaves a role vacant when its port names a door the topology lacks, whichever other door the record binds", () => {
-
-  const doors = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta"), stateDoor("c", "Lobby") ];
-  const sideNamed = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta"), stateDoor("c", "Side Entrance") ];
-  const portOneLost = [ portOn("port1", "unknown"), portOn("port2", "b"), portOn("port3", "c") ];
-  const portTwoLost = [ portOn("port1", "a"), portOn("port2", "unknown"), portOn("port3", "c") ];
-
-  /* Port 1 has said which door the main role belongs to, so the third door the record binds answers it on no arm that would otherwise have taken it: the embedded door,
-   * the location, a name reading as a main gate, and the first door. Port 2 keeps the side role, and turning its preference off moves nothing but that role.
-   */
-  for(const [ arm, device, topology ] of [ [ "the embedded door", gateDevice(portOneLost, { door: { unique_id: "c" } }), doors ],
-    [ "the location", gateDevice(portOneLost, { location_id: "c" }), doors ],
-    [ "the name", gateDevice(portOneLost), [ stateDoor("a", "Alpha"), stateDoor("b", "Beta"), stateDoor("c", "Main Gate") ] ],
-    [ "the first door", gateDevice(portOneLost), doors ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device, doors: topology, sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "b" }, arm);
-    assert.deepEqual(discoverDoorLocations({ device, doors: topology, sideDoorEligible: false }), { basis: "guess" }, arm + ", no side door in scope");
-  }
-
-  // Port 2 leaves the side role empty the same way, against the side door's name arm and its two-door arm alike, and port 1 keeps the main role.
-  for(const [ arm, topology ] of [ [ "the name", sideNamed ], [ "the two-door arm", doors ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice(portTwoLost), doors: topology, sideDoorEligible: true }),
-      { basis: "guess", mainDoorLocationId: "a" }, arm);
-  }
-
-  // Relay data changes neither, because a third binding carrying a relay names no role.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "unknown", GATE_OPERATOR_RELAY), portOn("port2", "b", GATE_DOOR_LOCK_RELAY),
-    portOn("port3", "c", "output_aux_relay") ]), doors, sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "a", GATE_OPERATOR_RELAY), portOn("port2", "unknown", GATE_DOOR_LOCK_RELAY),
-    portOn("port3", "c", "output_aux_relay") ]), doors: sideNamed, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a" });
-
-  // Each port vacates its own role and no other, so where the other port binds nothing that role still chooses among the doors the record binds.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "unknown"), portOn("port3", "c") ]), doors: sideNamed, sideDoorEligible: true }),
-    { basis: "guess", sideDoorLocationId: "c" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port2", "unknown"), portOn("port3", "c") ]), doors, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "c" });
-
-  // A hold under no relay data keeps its rule, because the held arms read the doors the record binds rather than a role's emptied list.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice(portOneLost), doors, held: { mainDoorLocationId: "c" }, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "c", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice(portTwoLost), doors, held: { sideDoorLocationId: "c" }, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "a", sideDoorLocationId: "c" });
-});
-
-test("discoverDoorLocations guesses for a port on an unknown door beside a known location, at adoption and on relay data, and not on a silent later pass", () => {
-
-  const doors = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta") ];
-  const guessed = { basis: "guess", mainDoorLocationId: "b", sideDoorLocationId: "a" };
-
-  // The location is a door the topology carries and neither port binds a known one, so at adoption and on relay data the location answers the main role and the two-door
-  // arm the side role.
-  for(const port of [ "port1", "port2" ]) {
-
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn(port, "unknown")], { location_id: "b" }), doors, sideDoorEligible: true }), guessed, port);
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn(port, "unknown", GATE_OPERATOR_RELAY)], { location_id: "b" }), doors, held: {},
-      sideDoorEligible: true }), guessed, port + " carrying a relay, past adoption");
-    assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn(port, "unknown")], { location_id: "b" }), doors, held: {}, sideDoorEligible: true }),
-      { basis: "guess" }, port + " carrying no relay, past adoption");
-  }
-});
-
-test("discoverDoorLocations moves nothing and fills nothing past adoption on a record with no relay data binding no known door", () => {
-
-  const doors = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta") ];
-
-  // A caller holding nothing finds each role empty, and they stay so however the record says nothing: no bindings, no extensions at all, or bare ports on unknown doors.
-  for(const [ shape, device ] of [ [ "no bindings", gateDevice([]) ], [ "no extensions", {} as AccessStateDevice ],
-    [ "bare ports on unknown doors", gateDevice([ portOn("port1", "elsewhere"), portOn("port2", "unknown") ]) ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device, doors, held: {}, sideDoorEligible: true }), { basis: "guess" }, shape);
-  }
-
-  // A role the caller holds stays, and the other role, which a pass at adoption would fill from the other door, stays empty.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors, held: { mainDoorLocationId: "a" }, sideDoorEligible: true }),
-    { basis: "guess", mainDoorLocationId: "a" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors, held: { sideDoorLocationId: "b" }, sideDoorEligible: true }),
-    { basis: "guess", sideDoorLocationId: "b" });
-
-  // Relay data is not silence, so ports on unknown doors still guess across the controller whatever the caller holds.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "elsewhere", GATE_OPERATOR_RELAY), portOn("port2", "unknown", GATE_DOOR_LOCK_RELAY) ]),
-    doors, held: {}, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a", sideDoorLocationId: "b" });
-});
-
-test("discoverDoorLocations leaves the side role empty where the two-door arm has no main door to tell the other door from", () => {
-
-  const doors = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta"), stateDoor("c", "Lobby"), stateDoor("d", "Delta") ];
-  const extensions = [ portOn("port1", "unknown"), portOn("port3", "c"), portOn("port4", "d") ];
-
-  // Port 1 lost its door and neutral names sit on the doors the record still binds, so no port and no name says which of them is the side door.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice(extensions), doors, sideDoorEligible: true }), { basis: "guess" });
-});
-
-test("discoverDoorLocations keeps port 1's door on the main role with the side preference off, though a third bound door is named like a main gate", () => {
-
-  // The third door comes first in the topology and the pool holds it, so a port 1 arm that answered only with a side door in scope would land the main role on it.
-  const doors = [ stateDoor("c", "Main Gate"), stateDoor("a", "Alpha"), stateDoor("b", "Beta") ];
-  const extensions = [ portOn("port1", "a", GATE_OPERATOR_RELAY), portOn("port2", "b", GATE_DOOR_LOCK_RELAY), portOn("port3", "c", "output_aux_relay") ];
-
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice(extensions), doors, sideDoorEligible: false }), { basis: "binding", mainDoorLocationId: "a" });
-});
-
-test("discoverDoorLocations keeps port 2's door out of the main role on every arm, whether or not a side door is in scope", () => {
-
-  const doors = [ stateDoor("b", "Vehicle Gate"), stateDoor("c", "Lobby") ];
-  const neutralDoors = [ stateDoor("b", "Alpha"), stateDoor("c", "Beta") ];
-  const lonePort = [portOn("port2", "b")];
-
-  /* The door port 2 names leaves nothing for the main door's arms to choose among, whichever of them would otherwise have taken it: the embedded door, the location, a
-   * name reading as a main gate, and the first door. Vacant is the answer each time, and turning the side door's preference off moves nothing but the side role.
-   */
-  for(const [ arm, device, topology ] of [ [ "the embedded door", gateDevice(lonePort, { door: { unique_id: "b" } }), doors ],
-    [ "the location", gateDevice(lonePort, { location_id: "b" }), doors ], [ "the name", gateDevice(lonePort), doors ],
-    [ "the first door", gateDevice(lonePort), neutralDoors ] ] as const) {
-
-    assert.deepEqual(discoverDoorLocations({ device, doors: topology, sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "b" }, arm);
-    assert.deepEqual(discoverDoorLocations({ device, doors: topology, sideDoorEligible: false }), { basis: "guess" }, arm + ", no side door in scope");
-  }
-
-  // Both ports on one door give it to the main role through port 1, and the side role takes nothing, because no side arm answers the main door.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "b", GATE_OPERATOR_RELAY), portOn("port2", "b", GATE_DOOR_LOCK_RELAY) ]), doors,
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "b" });
-});
-
-test("discoverDoorLocations keeps a held role through every record carrying no relay data, and only those", () => {
-
-  const pedestrianGate = stateDoor("a", "Pedestrian Gate");
-  const vehicleGate = stateDoor("b", "Vehicle Gate");
-  const doors = [ pedestrianGate, vehicleGate ];
-  const held = { mainDoorLocationId: "a", sideDoorLocationId: "b" };
-  const heldRoles = { basis: "guess", ...held };
-
-  // The door names and the bindings both point the other way, so nothing but the hold produces this pair: the ports traded with no relay data, and no bindings at all.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "b"), portOn("port2", "a") ]), doors, held, sideDoorEligible: true }), heldRoles);
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors, held, sideDoorEligible: true }), heldRoles);
-  assert.deepEqual(discoverDoorLocations({ device: {} as AccessStateDevice, doors, held, sideDoorEligible: true }), heldRoles);
-
-  // A third door the arms could otherwise choose first changes nothing, and two doors alone could not tell a held side door from the two-door arm's answer.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors: [ stateDoor("c", "Alpha"), stateDoor("a", "Beta"), stateDoor("b", "Gamma") ], held,
-    sideDoorEligible: true }), heldRoles);
-
-  // Relay data that disagrees wins, whether it names both roles or only one port's, and so does a relay key on any other binding, because each is relay data.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice(gatePorts({ main: vehicleGate, side: pedestrianGate })), doors, held,
-    sideDoorEligible: true }), { basis: "binding", mainDoorLocationId: "b", sideDoorLocationId: "a" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "b", GATE_OPERATOR_RELAY), portOn("port2", "a") ]), doors, held,
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "b", sideDoorLocationId: "a" }, "port 1 carrying a relay and port 2 bare");
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "b"), portOn("port2", "a"), portOn("port3", "c", "output_aux_relay") ]),
-    doors: [ ...doors, stateDoor("c", "Gamma") ], held, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "b", sideDoorLocationId: "a" },
-  "a third binding alone carrying a relay key");
-});
-
-test("discoverDoorLocations lets a held role go when its door is lost or falls outside the doors a bare binding names, and fills a role nothing holds", () => {
-
-  const doors = [ stateDoor("a", "Alpha"), stateDoor("b", "Beta"), stateDoor("c", "Lobby") ];
-
-  // A lost door yields, and a record saying nothing fills the role it leaves with nothing, while the role the other door holds stands.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors: [ stateDoor("b", "Vehicle Gate"), stateDoor("c", "Lobby") ],
-    held: { mainDoorLocationId: "a", sideDoorLocationId: "b" }, sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([]), doors: [ stateDoor("a", "Pedestrian Gate"), stateDoor("b", "Vehicle Gate") ],
-    held: { mainDoorLocationId: "a", sideDoorLocationId: "unknown" }, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a" });
-
-  // A record binding those doors lets the role fall to the arms, and the pool keeps the main door off the held side door though its name reads as a main gate.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port3", "b"), portOn("port4", "c") ]),
-    doors: [ stateDoor("b", "Vehicle Gate"), stateDoor("c", "Lobby") ], held: { mainDoorLocationId: "a", sideDoorLocationId: "b" }, sideDoorEligible: true }),
-  { basis: "guess", mainDoorLocationId: "c", sideDoorLocationId: "b" });
-
-  // A held door outside the doors a bare binding names yields too, which is how a guess on another hub's door ends, and a hold reading the whole topology keeps it.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "a"), portOn("port2", "b") ]), doors, held: { mainDoorLocationId: "c" },
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port1", "a"), portOn("port2", "b") ]), doors,
-    held: { mainDoorLocationId: "a", sideDoorLocationId: "c" }, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a", sideDoorLocationId: "b" });
-
-  // One known door is enough to draw that line: bare port 1 alone on a withdraws a side role held on b, and bare port 2 alone on b withdraws a main role held on a.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn("port1", "a")]), doors, held: { mainDoorLocationId: "a", sideDoorLocationId: "b" },
-    sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn("port2", "b")]), doors, held: { mainDoorLocationId: "a", sideDoorLocationId: "b" },
-    sideDoorEligible: true }), { basis: "guess", sideDoorLocationId: "b" });
-
-  // A held main door that is lost with bare port 1 on the held side door gives main that door, because port 1's arm reads the topology, and the side role yields to it.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn("port1", "b")]), doors: [ stateDoor("b", "Beta"), stateDoor("c", "Lobby") ],
-    held: { mainDoorLocationId: "a", sideDoorLocationId: "b" }, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "b" });
-
-  // No side arm answers the main door, the held one included: bare port 1 on a door held as the side door takes it for main and leaves the side role vacant.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([portOn("port1", "a")]), doors: [ stateDoor("a", "Alpha"), stateDoor("b", "Beta") ],
-    held: { sideDoorLocationId: "a" }, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a" });
-
-  // A vacant role is no held role, so a pass with no relay data can fill it from a door the record binds, whichever of the roles stands vacant.
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port3", "a"), portOn("port4", "b") ]), doors: [ stateDoor("a", "Alpha"), stateDoor("b", "Beta") ],
-    held: { mainDoorLocationId: "a" }, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a", sideDoorLocationId: "b" });
-  assert.deepEqual(discoverDoorLocations({ device: gateDevice([ portOn("port3", "a"), portOn("port4", "b") ]), doors: [ stateDoor("a", "Alpha"), stateDoor("b", "Beta") ],
-    held: { sideDoorLocationId: "b" }, sideDoorEligible: true }), { basis: "guess", mainDoorLocationId: "a", sideDoorLocationId: "b" });
-});
-
-test("gateDoorRelayKey reads the relay each door's port names, selecting by port", () => {
-
-  // The ports carry each other's relays and are delivered backwards, so neither a literal nor the delivered order can answer these.
-  const traded = gateDevice([ portOn("port2", "b", GATE_OPERATOR_RELAY), portOn("port1", "a", GATE_DOOR_LOCK_RELAY) ]);
-
-  assert.equal(gateDoorRelayKey({ device: traded, isSideDoor: false }), GATE_DOOR_LOCK_RELAY);
-  assert.equal(gateDoorRelayKey({ device: traded, isSideDoor: true }), GATE_OPERATOR_RELAY);
-
-  // A port the record does not bind, a port carrying no relay data, a record carrying no bindings and a third binding's relay each answer nothing for the port.
-  const portOneAlone = gateDevice([portOn("port1", "a", GATE_OPERATOR_RELAY)]);
-
-  assert.equal(gateDoorRelayKey({ device: portOneAlone, isSideDoor: true }), undefined);
-  assert.equal(gateDoorRelayKey({ device: gateDevice([ portOn("port1", "a"), portOn("port2", "b") ]), isSideDoor: false }), undefined);
-  assert.equal(gateDoorRelayKey({ device: {} as AccessStateDevice, isSideDoor: false }), undefined);
-  assert.equal(gateDoorRelayKey({ device: gateDevice([portOn("port3", "c", "output_aux_relay")]), isSideDoor: false }), undefined);
-});
-
 test("a record carrying only the members every census establishes degrades by absence rather than throwing", () => {
 
   const projected = coreRecord();
@@ -1677,9 +1340,9 @@ test("a record carrying only the members every census establishes degrades by ab
   assert.equal(dpsSensorEligible({ device: projected, entry: undefined }), false);
   assert.equal(dpsSensorEligible({ device: projected, entry: { dps: "open", location_id: "door1" } }), true);
 
-  // No embedded door snapshot means the live binding is what resolves the door.
-  assert.deepEqual(discoverDoorLocations({ device: projected, doors: [stateDoor("door1", "Front Door")], sideDoorEligible: false }),
-    { basis: "guess", mainDoorLocationId: "door1" });
+  // No port bindings means the location the record names is the door it drives, so it is a member under its plain serial.
+  assert.equal(membershipVerdict(projected, { doors: new Map([[ "door1", { unique_id: "door1" } as AccessStateDoor ]]), root: null }), "member");
+  assert.equal(deviceSerial({ ...projected, mac: "74:ac:b9:d5:5b:9c" }), "74ACB9D55B9C");
 
   // No display model and no hardware model means the type mapping answers.
   assert.equal(deviceModel(projected), "UA Hub");
@@ -2034,17 +1697,22 @@ test("doorGuardChoices labels a door's guards by name where the census knows the
 
 test("resolveDoorService takes an explicit service as chosen and defers everything else to the hardware", () => {
 
-  for(const deviceType of [ "UGT", "UAH", "UA-Ultra", "UAH-Ent" ]) {
+  const vehicle = hubRecord({ device_type: "UGT", source_id: "port1" });
+  const pedestrian = hubRecord({ device_type: "UGT", source_id: "port2" });
 
-    assert.equal(resolveDoorService({ choice: "Lock", deviceType }), "Lock");
-    assert.equal(resolveDoorService({ choice: "GarageDoorOpener", deviceType }), "GarageDoorOpener");
+  for(const device of [ vehicle, pedestrian, hubRecord({}), hubRecord({ device_type: "UA-ULTRA" }), hubRecord({ device_type: "UAH-Ent", source_id: "port1" }) ]) {
+
+    assert.equal(resolveDoorService({ choice: "Lock", device }), "Lock");
+    assert.equal(resolveDoorService({ choice: "GarageDoorOpener", device }), "GarageDoorOpener");
   }
 
-  // The automatic choice, nothing configured, and text the catalog does not offer all read as the hardware's own default.
+  // The automatic choice, nothing configured, and text the catalog does not offer all read as the hardware's own default: an opener for a UA Gate's vehicle gate,
+  // and a lock for its pedestrian door and every other door.
   for(const choice of [ "Automatic", undefined, null, "", "Sideways" ]) {
 
-    assert.equal(resolveDoorService({ choice, deviceType: "UGT" }), "GarageDoorOpener", "a gate defaults to an opener for " + String(choice));
-    assert.equal(resolveDoorService({ choice, deviceType: "UAH" }), "Lock", "a hub defaults to a lock for " + String(choice));
+    assert.equal(resolveDoorService({ choice, device: vehicle }), "GarageDoorOpener", "a vehicle gate defaults to an opener for " + String(choice));
+    assert.equal(resolveDoorService({ choice, device: pedestrian }), "Lock", "a pedestrian door defaults to a lock for " + String(choice));
+    assert.equal(resolveDoorService({ choice, device: hubRecord({}) }), "Lock", "a hub defaults to a lock for " + String(choice));
   }
 
   // The offered values are the services and the automatic choice, spelled as the option value a user writes, such as Enable.Hub.Door.Service=GarageDoorOpener.
@@ -2072,25 +1740,31 @@ test("the hub sensor list offers every member with no device and only the ones a
     { label: "Door position sensor", value: "DPS" },
     { label: "Remote release", value: "REL" },
     { label: "Request to enter", value: "REN" },
-    { label: "Request to exit", value: "REX" },
-    { label: "Side door position sensor", value: "SideDoorDPS" }
+    { label: "Request to exit", value: "REX" }
   ]);
 
-  const hardware = (model: string): { capabilities: string[]; display_model: string } => ({ capabilities: ["is_hub"], display_model: model });
+  const hardware = (deviceType: string): { capabilities: string[]; device_type: string } => ({ capabilities: ["is_hub"], device_type: deviceType });
 
-  // Each family is offered exactly the inputs it drives: the UA Hub every one but the gate's side door, the Ultra its position and exit inputs, the gate its two
-  // position sensors, and the Door Mini its position and exit inputs.
-  assert.deepEqual(hubSensorChoices(hardware("UA Hub")).map(choice => choice.value), [ "DPS", "REL", "REN", "REX" ]);
-  assert.deepEqual(hubSensorChoices(hardware("UA Ultra")).map(choice => choice.value), [ "DPS", "REX" ]);
-  assert.deepEqual(hubSensorChoices(hardware("UA Gate")).map(choice => choice.value), [ "DPS", "SideDoorDPS" ]);
-  assert.deepEqual(hubSensorChoices(hardware("UA Hub Door Mini")).map(choice => choice.value), [ "DPS", "REX" ]);
+  // Each family is offered exactly the inputs it drives: the UA Hub every one, the Ultra and the Door Mini their position and exit inputs, and each door of a UA Gate
+  // or a UA Retrofit Hub its position sensor.
+  assert.deepEqual(hubSensorChoices(hardware("UAH")).map(choice => choice.value), [ "DPS", "REL", "REN", "REX" ]);
+  assert.deepEqual(hubSensorChoices(hardware("UA-ULTRA")).map(choice => choice.value), [ "DPS", "REX" ]);
+  assert.deepEqual(hubSensorChoices(hardware("UGT")).map(choice => choice.value), ["DPS"]);
+  assert.deepEqual(hubSensorChoices(hardware("URET")).map(choice => choice.value), ["DPS"]);
+  assert.deepEqual(hubSensorChoices(hardware("UA-Hub-Door-Mini")).map(choice => choice.value), [ "DPS", "REX" ]);
+
+  /* The model is read from the hardware type, so a door split out of a gate, whose display model names its port, is offered what its gate drives, and a row from
+   * the official listing, which carries a type and no display model, is offered what its model drives.
+   */
+  assert.deepEqual(hubSensorChoices(hubRecord({ device_type: "UGT", display_model: "UA Gate Port2", source_id: "port2" })).map(choice => choice.value), ["DPS"]);
+  assert.deepEqual(hubSensorChoices({ capabilities: ["is_hub"], device_type: "UAH" }).map(choice => choice.value), [ "DPS", "REL", "REN", "REX" ]);
 
   // A model no member names is offered nothing, which is why the hub reads its sensor selection against the whole table rather than a device-narrowed list: an
-  // Enterprise hub's port would otherwise resolve to no sensors at all.
+  // Enterprise hub's door would otherwise resolve to no sensors at all.
   assert.deepEqual(hubSensorChoices(hardware("UAH-Ent")), []);
 
   // The models the option is scoped to are the union of what the table names, deduplicated in the order the table first names each one.
-  assert.deepEqual(hubSensorModels(), [ "UA Ultra", "UA Hub", "UA Hub Door Mini", "UA Gate" ]);
+  assert.deepEqual(hubSensorModels(), [ "UA Ultra", "UA Hub", "UA Hub Door Mini", "UA Gate", "UA Retrofit Hub 2" ]);
 });
 
 test("the logging list offers every category with no device and narrows on the model or the capability with one", () => {
@@ -2098,12 +1772,13 @@ test("the logging list offers every category with no device and narrows on the m
   assert.deepEqual(logEventChoices().map(choice => choice.value), [ "Doorbell", "DPS", "Lock", "REL", "REN", "REX" ]);
 
   // A doorbell-capable UA Hub gets every category. The lock category is gated on the hub capability rather than on a model, so it travels with the hardware role.
-  assert.deepEqual(logEventChoices({ capabilities: [ "is_hub", "door_bell" ], display_model: "UA Hub" }).map(choice => choice.value),
+  assert.deepEqual(logEventChoices({ capabilities: [ "is_hub", "door_bell" ], device_type: "UAH" }).map(choice => choice.value),
     [ "Doorbell", "DPS", "Lock", "REL", "REN", "REX" ]);
 
   // A hub without a doorbell is offered no doorbell category, and the terminal-input categories follow the same models their sensors do.
-  assert.deepEqual(logEventChoices({ capabilities: ["is_hub"], display_model: "UA Gate" }).map(choice => choice.value), [ "DPS", "Lock" ]);
-  assert.deepEqual(logEventChoices({ capabilities: ["is_hub"], display_model: "UA Ultra" }).map(choice => choice.value), [ "DPS", "Lock", "REX" ]);
+  assert.deepEqual(logEventChoices({ capabilities: ["is_hub"], device_type: "UGT" }).map(choice => choice.value), [ "DPS", "Lock" ]);
+  assert.deepEqual(logEventChoices({ capabilities: ["is_hub"], device_type: "URET" }).map(choice => choice.value), [ "DPS", "Lock" ]);
+  assert.deepEqual(logEventChoices({ capabilities: ["is_hub"], device_type: "UA-ULTRA" }).map(choice => choice.value), [ "DPS", "Lock", "REX" ]);
 });
 
 // The stability window the production gate uses and an instant to read it from, restated as plain literals so the arithmetic rows read independently of the settings

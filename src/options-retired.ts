@@ -22,8 +22,7 @@ const RETIRED_FAMILIES: readonly RetiredFamily[] = [
     { default: true, option: "Hub.DPS", value: "DPS" },
     { default: true, option: "Hub.REL", value: "REL" },
     { default: true, option: "Hub.REN", value: "REN" },
-    { default: true, option: "Hub.REX", value: "REX" },
-    { default: true, option: "Hub.SideDoor.DPS", value: "SideDoorDPS" }
+    { default: true, option: "Hub.REX", value: "REX" }
   ], option: "Hub.Sensors" },
   { members: [
 

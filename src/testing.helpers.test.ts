@@ -10,8 +10,8 @@
 import { ACCESSORY_SAVE_WINDOW_MS, FeatureOptions } from "homebridge-plugin-utils";
 import { ACCESS_WEBHOOK_PORT, PLATFORM_NAME, PLUGIN_NAME } from "./settings.ts";
 import type { AccessBootstrapConfig, AccessDoorConfig, OfficialApi } from "unifi-access";
-import { ROOT_ID, buildingTopology, configRows, doorsTopology, hubRecord, labeledLines, makeClientDouble, makeControllerDouble, makePlatformDouble,
-  makeTestAccessory, makeTestApi, readerRecord, savesOn } from "./testing.helpers.ts";
+import { ROOT_ID, buildingTopology, configRows, doorsTopology, gatePort, gatePorts, hubRecord, labeledLines, makeClientDouble, makeControllerDouble,
+  makePlatformDouble, makeTestAccessory, makeTestApi, readerRecord, savesOn } from "./testing.helpers.ts";
 import { TestClock, TestMqttClient, TestMqttClientFactory, capturingLog, silentLog } from "homebridge-plugin-utils/testing";
 import type { AccessAccessory } from "./types.ts";
 import assert from "node:assert/strict";
@@ -55,8 +55,16 @@ test("doorsTopology gives each door its own device group rather than one shared 
   const doors = doorsOf(doorsTopology([ { devices: first, id: "door1" }, { devices: second, id: "door2" } ]));
 
   assert.deepEqual(doors.map(door => door.unique_id), [ "door1", "door2" ], "each entry becomes its own door, in the order it was given");
-  assert.deepEqual(doors[0]?.device_groups, [first], "the first door serves only the hardware handed to it");
-  assert.deepEqual(doors[1]?.device_groups, [second], "and the second serves only its own");
+  assert.deepEqual(doors[0]?.device_groups, [[{ location_id: "door1", unique_id: "device1" }]], "the first door serves only the hardware handed to it");
+  assert.deepEqual(doors[1]?.device_groups, [[{ location_id: "door2", unique_id: "device2" }]], "and the second serves only its own");
+});
+
+test("doorsTopology places each record at the door it hangs off, unless the record names a location of its own", () => {
+
+  const doors = doorsOf(doorsTopology([{ devices: [ { unique_id: "device1" }, { location_id: ROOT_ID, unique_id: "device2" } ], id: "door1" }]));
+
+  // A captured record under a door names that door, which is what a hub binding no port drives, while a record placed elsewhere keeps the location it names.
+  assert.deepEqual(doors[0]?.device_groups, [[ { location_id: "door1", unique_id: "device1" }, { location_id: ROOT_ID, unique_id: "device2" } ]]);
 });
 
 test("doorsTopology names a door after its identity by default and carries a supplied name into both names a door has", () => {
@@ -417,6 +425,9 @@ test("makeClientDouble answers a healthy client over the store it is handed, ine
 
   let disposals = 0;
 
+  // The handle's hub drives a door, which is what the hub lookup answers by.
+  store.applyRefreshDocuments({ controller: null, topology: doorsTopology([{ devices: [hubRecord({ location_id: "door1" })], id: "door1" }]) });
+
   const handed = makeClientDouble({ connection, controllerInfo, handles: new Map([[ "device1", handle ]]), official, onDispose: (): void => { disposals++; }, store });
 
   assert.equal(handed.connection, connection, "a connection the arm hands over is the one the client answers with");
@@ -427,6 +438,38 @@ test("makeClientDouble answers a healthy client over the store it is handed, ine
   await handed[Symbol.asyncDispose]();
 
   assert.equal(disposals, 1, "and a disposal reaches the arm's own count, once");
+});
+
+test("makeClientDouble answers a handle only through the lookup unifi-access answers it through, and goes dead where the library's handle would", () => {
+
+  const store = createStateStore({});
+  const handles = new Map<string, unknown>([ [ "device1", { view: "hub" } ], [ "ext-port1", { view: "port 1" } ], [ "ext-port2", { view: "port 2" } ],
+    [ "reader1", { view: "reader" } ] ]);
+  const client = makeClientDouble({ controllerInfo: null, handles, store });
+  const seed = (extensions: Record<string, unknown>[]): void => store.applyRefreshDocuments({ controller: null, topology: doorsTopology([
+    { devices: [ hubRecord({ device_type: "UGT", extensions, location_id: ROOT_ID }), readerRecord({ location_id: "door1" }) ], id: "door1" },
+    { devices: [], id: "door2" } ]) });
+
+  // A hub driving one door answers through the hub lookup alone, and a reader through the device lookup alone.
+  seed([gatePort({ doorId: "door1", port: "port1" })]);
+
+  assert.equal(client.hub("device1"), handles.get("device1"));
+  assert.equal(client.accessPoint("device1"), undefined);
+  assert.equal(client.hub("reader1"), undefined);
+  assert.equal(client.device("reader1"), handles.get("reader1"));
+
+  // Driving two doors, the hub's own view goes dead and each door answers through the access-point lookup by its own identity.
+  seed(gatePorts({ pedestrian: { name: "Walkway", unique_id: "door2" }, vehicle: { name: "Driveway", unique_id: "door1" } }));
+
+  assert.equal(client.hub("device1"), undefined);
+  assert.equal(client.accessPoint("ext-port1"), handles.get("ext-port1"));
+  assert.equal(client.accessPoint("ext-port2"), handles.get("ext-port2"));
+
+  // Driving none, nothing answers for the hub or for either of its doors.
+  seed([]);
+
+  assert.equal(client.hub("device1"), undefined);
+  assert.equal(client.accessPoint("ext-port1"), undefined);
 });
 
 test("labeledLines renders every captured line after the level it was said at, in the order the lines were said", () => {

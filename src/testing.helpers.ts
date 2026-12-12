@@ -3,7 +3,7 @@
  * testing.helpers.ts: The fixture builders more than one suite reads - the Homebridge runtime and the builder of every Homebridge API double, the accessories
  * built on that runtime and the readers of what HAP recorded on them, the line a name watch logs as it restores a name, the topology documents, the configuration
  * rows, a UA Gate's port bindings, the managed device records, the platform and controller doubles every suite stands its devices up over, the cast that reads a
- * real platform's plumbing, and the client double a real controller logs in over.
+ * real platform's plumbing, and the client double a real controller logs in over, with the registry rule its handles answer by.
  *
  * Every accessory, service and characteristic a suite touches is the real thing. This file loads the Homebridge runtime once, through homebridge-plugin-utils'
  * Homebridge double, and makeTestApi builds every API double a suite uses over it, so an accessory is Homebridge's own PlatformAccessory over the hap-nodejs copy
@@ -28,8 +28,8 @@
 import { ACCESS_WEBHOOK_PORT, PLATFORM_NAME, PLUGIN_NAME } from "./settings.ts";
 import type { API, CharacteristicValue, Logging } from "homebridge";
 import type { AccessAccessory, AccessAccessoryContext } from "./types.ts";
-import type { AccessBootstrapConfig, AccessCapabilities, AccessClient, AccessDeviceEntryConfig, AccessDoorStateEntry, AccessEventPacket, AccessStateDevice,
-  OfficialApi, createStateStore } from "unifi-access";
+import type { AccessBootstrapConfig, AccessCapabilities, AccessClient, AccessDeviceEntryConfig, AccessDoorStateEntry, AccessEventPacket, AccessState,
+  AccessStateDevice, OfficialApi, createStateStore } from "unifi-access";
 import type { AccessControllerOptions, AccessOptions } from "./options.ts";
 import type { AccessEvents, AccessListener } from "./controller/events.ts";
 import type { AccessLoginOutcome, ControllerIdentity, ControllerOwnershipKeys, DecoratedSerial, MembershipClaims } from "./policy.ts";
@@ -39,6 +39,7 @@ import { TestClock, TestMqttClientFactory, formatLogEntry, loadHomebridge, silen
 import type { TestHomebridgeApi, TestLogEntry, TestMqttClient, TestPlatformAccessory } from "homebridge-plugin-utils/testing";
 import { controllerIdentity, deviceModel } from "./policy.ts";
 import { featureOptionCategories, featureOptions } from "./options.ts";
+import { hubDoorScopes, isHub, selectAccessPoints, selectDoorStates } from "unifi-access";
 import type { AccessController } from "./controller/controller.ts";
 import type { AccessPlatform } from "./platform.ts";
 import { translateRetiredOptions } from "./options-retired.ts";
@@ -181,7 +182,7 @@ export function labeledLines(entries: readonly TestLogEntry[]): string[] {
 export const RESTORED_LINE = "Restored the name the plugin owns for a service after the Home app renamed it.";
 
 /**
- * The building every topology document below roots at, and the location an Enterprise hub is recognized as building-hosted by.
+ * The building every topology document below roots at, and the location a hub placed at the building rather than at one of its doors names.
  */
 export const ROOT_ID = "root1";
 
@@ -218,8 +219,9 @@ export function buildingTopology(devices: Record<string, unknown>[]): AccessBoot
 /**
  * Build a minimal topology document whose doors each carry their own serving hardware, on a single floor under the building.
  *
- * The library resolves a door's serving hardware from that door's own device group, so this is the document any arm about door state has to seed: hardware placed
- * under a door serves that door and seeds what the door establishes.
+ * A captured record placed under a door names that door as its location, and a hub binding no port drives the door its location names, so each record here is
+ * placed at the door it hangs off unless the arm names another location for it. This is the document any arm about door state has to seed: hardware placed under
+ * a door serves that door and seeds what the door establishes.
  *
  * @param doors - Each door's identity, the device records serving it, and the name it carries. The name defaults to the identity in prose form, and a door's full
  *                name always reads the same as its name.
@@ -235,8 +237,8 @@ export function doorsTopology(doors: { devices: Record<string, unknown>[]; id: s
     extras: {},
     floors: [{
 
-      doors: doors.map(({ devices, id, name = "Door " + id }) => ({ device_groups: [devices], extras: {}, full_name: name, level: 2, location_type: "door", name,
-        unique_id: id, up_id: "floor1" })),
+      doors: doors.map(({ devices, id, name = "Door " + id }) => ({ device_groups: [devices.map(device => ({ location_id: id, ...device }))], extras: {},
+        full_name: name, level: 2, location_type: "door", name, unique_id: id, up_id: "floor1" })),
       floor_number: 1,
       level: 1,
       name: "Test Floor",
@@ -269,7 +271,7 @@ export function configRows({ deviceId = "device1", entries, tag = "input_state" 
   return Object.entries(entries).map(([ key, value ]) => ({ device_id: deviceId, key, tag, value }));
 }
 
-// The relay keys a captured UA Gate's ports name, written as literals so a suite proves the policy's spelling rather than agreeing with whatever the policy answers.
+// The relay keys a captured UA Gate's ports name, written as literals so a binding carries what a capture carries rather than whatever a suite happens to agree on.
 export const GATE_DOOR_LOCK_RELAY = "output_door_lock_relay";
 export const GATE_OPERATOR_RELAY = "output_oper1_relay";
 
@@ -292,19 +294,19 @@ export function gatePort({ deviceId = "device1", doorId, name, port, relayKey }:
 }
 
 /**
- * Build both of a UA Gate's port bindings as a captured gate record carries them, each under the name of the door it serves: port 1 on its operator relay and port 2 on
- * its door-lock relay. Every identity is the calling arm's stand-in.
+ * Build both of a UA Gate's port bindings as a captured gate record carries them, each under the name of the door it serves: port 1 on its operator relay, serving the
+ * vehicle gate, and port 2 on its door-lock relay, serving the pedestrian door. Every identity is the calling arm's stand-in.
  *
- * @param options - deviceId: the device the bindings are addressed to, defaulting to the identity the shared hub record carries; main: the door port 1 serves; side: the
- *                  door port 2 serves.
+ * @param options - deviceId: the device the bindings are addressed to, defaulting to the identity the shared hub record carries; pedestrian: the door port 2 serves;
+ *                  vehicle: the door port 1 serves.
  *
  * @returns The extensions, port 1's first, as the capture delivers them.
  */
-export function gatePorts({ deviceId, main, side }: { deviceId?: string; main: { name: string; unique_id: string }; side: { name: string; unique_id: string };
-}): Record<string, unknown>[] {
+export function gatePorts({ deviceId, pedestrian, vehicle }: { deviceId?: string; pedestrian: { name: string; unique_id: string };
+  vehicle: { name: string; unique_id: string }; }): Record<string, unknown>[] {
 
-  return [ gatePort({ deviceId, doorId: main.unique_id, name: main.name, port: "port1", relayKey: GATE_OPERATOR_RELAY }),
-    gatePort({ deviceId, doorId: side.unique_id, name: side.name, port: "port2", relayKey: GATE_DOOR_LOCK_RELAY }) ];
+  return [ gatePort({ deviceId, doorId: vehicle.unique_id, name: vehicle.name, port: "port1", relayKey: GATE_OPERATOR_RELAY }),
+    gatePort({ deviceId, doorId: pedestrian.unique_id, name: pedestrian.name, port: "port2", relayKey: GATE_DOOR_LOCK_RELAY }) ];
 }
 
 /**
@@ -575,17 +577,59 @@ export function makeControllerDouble(options: ControllerDoubleOptions = {}): Acc
 
 // The client double.
 
+/**
+ * The record a client handle reads for an identity, by unifi-access's own registry rule over a state: a hub view answers a hub record driving exactly one door, an
+ * access-point view answers a door the library splits out of a hub driving several, and a device view answers any record the state holds. A view whose rule no
+ * longer holds answers nothing, which is how the library's own handle reads once its record has moved on, so a double built over this goes dead exactly when the
+ * library's handle would.
+ *
+ * @param state - The state to read.
+ * @param id    - The record identity the handle answers for.
+ * @param view  - Which of the client's handle lookups is asked.
+ *
+ * @returns The record the view reads, or `undefined` where the library would answer no handle.
+ */
+export function handleRecord(state: AccessState, id: string, view: "accessPoint" | "device" | "hub"): AccessStateDevice | undefined {
+
+  switch(view) {
+
+    case "accessPoint":
+
+      return selectAccessPoints(state).find(door => door.unique_id === id);
+
+    case "device":
+
+      return state.devices.get(id);
+
+    default: {
+
+      const record = state.devices.get(id);
+
+      return ((record !== undefined) && isHub(record) && ([...hubDoorScopes(record, state.doors).take(2)].length === 1)) ? record : undefined;
+    }
+  }
+}
+
 /* The client double a controller is stood up over: the members the controller reads on a connected client, and the ones its login path touches - the event
- * bridge's subscription, the controller's name, the published API where an arm supplies one, and the disposal a disabled controller performs. What varies
- * between harnesses is injected; everything else is the same inert stub, so an arm that drives a real login() reaches the membership seed and the removal gate
- * over the caller's own store.
+ * bridge's subscription, the controller's name, the published API where an arm supplies one, the live door states a hub reads its door from, and the disposal a
+ * disabled controller performs. What varies between harnesses is injected; everything else is the same inert stub, so an arm that drives a real login() reaches the
+ * membership seed and the removal gate over the caller's own store.
  */
 export function makeClientDouble(options: { connection?: unknown; controllerInfo: Record<string, unknown> | null; controllerName?: string;
   handles?: Map<string, unknown>; official?: OfficialApi | null; onDispose?: () => void; store: ReturnType<typeof createStateStore>; }): AccessClient {
 
+  /* The handles an arm named, by the record identity each one answers for, each answered only through the lookup the library would answer it through at that
+   * moment. An arm naming none answers no handle at all, which is what keeps every other arm's adoption stopping short of a constructed device - the state they are
+   * about is the accessory list rather than what hangs off it.
+   */
+  const handled = (id: string, view: "accessPoint" | "device" | "hub"): unknown => {
+
+    return (handleRecord(options.store.snapshot(), id, view) === undefined) ? undefined : options.handles?.get(id);
+  };
+
   return {
 
-    accessPoint: (): undefined => undefined,
+    accessPoint: (id: string): unknown => handled(id, "accessPoint"),
     // A connection that reads healthy and yields nothing unless an arm supplies one it drives, which is what keeps every other arm's observer inert.
     connection: options.connection ?? { isHealthy: true, isLost: false, observe: async function *(): AsyncGenerator {
 
@@ -593,11 +637,12 @@ export function makeClientDouble(options: { connection?: unknown; controllerInfo
     } },
     controllerInfo: options.controllerInfo,
     controllerName: options.controllerName ?? "Test Controller",
-    device: (): undefined => undefined,
-    /* The handles an arm named, by the record identity each one answers for. An arm naming none answers no handle at all, which is what keeps every other arm's
-     * adoption stopping short of a constructed device - the state they are about is the accessory list rather than what hangs off it.
-     */
-    hub: (id: string): unknown => options.handles?.get(id),
+    device: (id: string): unknown => handled(id, "device"),
+    get doorStates(): AccessState["doorStates"] {
+
+      return selectDoorStates(options.store.snapshot());
+    },
+    hub: (id: string): unknown => handled(id, "hub"),
     official: options.official ?? null,
     on: (): Disposable => ({ [Symbol.dispose]: (): void => undefined }),
     state: options.store,

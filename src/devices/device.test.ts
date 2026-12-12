@@ -861,6 +861,26 @@ test("an Enterprise port's identity is captured at adoption and survives a recor
   assert.equal(device.id, "AABBCCDDEE02-PORT1", "the identity is composed once and never re-read from the live record");
 });
 
+test("HomeKit's serial number is the device's identity, so the doors of one hub show distinct serials, each the one its options and topics address", () => {
+
+  // Two doors of one hub share its hardware address and differ by their port, so a serial number composed from the address alone would show both doors as one.
+  const serials = [ "port1", "port2" ].map(port => {
+
+    const harness = makeHarness([], { construction: portRecord(port) });
+    const device = new TestDevice(harness.controller, harness.projection, harness.accessory, harness.construction);
+
+    device.configureInfo();
+
+    const written = harness.infoWrites.filter(write => write.characteristic === Characteristic.SerialNumber.UUID).map(write => write.value);
+
+    assert.deepEqual(written, [device.id], "the serial number written is the identity the device is addressed by");
+
+    return written[0];
+  });
+
+  assert.deepEqual(serials, [ "AABBCCDDEE02-PORT1", "AABBCCDDEE02-PORT2" ]);
+});
+
 test("a typed delivery registration lands in the same map that cleanup drains", () => {
 
   const harness = makeHarness([]);

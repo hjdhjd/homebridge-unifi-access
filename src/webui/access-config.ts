@@ -343,7 +343,7 @@ const STALE_SELECTION_GUIDANCE = "Refresh the controller list to take it off the
  * them rather than in what they look like. Each leads with the controller's own row: a credentialed connect fills it from the controller's information document and
  * follows it with the topology document's devices, while a token-only connect, which never reaches that document, fills it with the configured address and empty
  * values and follows it with the official API's adopted inventory. Telling them apart is what lets the page say what a local user's credentials would add - the
- * controller's own document, with its name, its uptime, and an Enterprise hub's ports - without ever reporting a working controller as broken.
+ * controller's own document, with its name, its uptime, and the doors a multi-door hub drives - without ever reporting a working controller as broken.
  *
  * The verdict carries the device list, the outcome tag, and the failure text together, so each consumer reads the one field it needs without re-deriving the
  * outcome: the connection editor treats anything but a failure as a valid login, while the device view hands the list and the text straight to the framework. A

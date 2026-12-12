@@ -52,11 +52,11 @@ export interface AccessControllerTokens {
 /* The device models a feature option or category can be scoped to, plus the sentinels that scope to something other than a model: "all" for any device type, and
  * "controller" for the controller itself.
  *
- * The union is closed because the model vocabulary is this plugin's own rather than the controller's - the webUI compares these keys against a device's
- * display_model, and the documentation renderer expands them into prose - so a misspelling or an invented sentinel is a compile error here rather than a silently
- * wrong visibility verdict in the browser or a raw key leaking into the published reference.
+ * The union is closed because the model vocabulary is this plugin's own rather than the controller's - the webUI compares these keys against the hardware model
+ * the settings server stamps on each device row from its device type, and the documentation renderer expands them into prose - so a misspelling or an invented
+ * sentinel is a compile error here rather than a silently wrong visibility verdict in the browser or a raw key leaking into the published reference.
  */
-export type AccessModelKey = "UA Gate" | "UA Hub" | "UA Hub Door Mini" | "UA Ultra" | "all" | "controller";
+export type AccessModelKey = "UA Gate" | "UA Hub" | "UA Hub Door Mini" | "UA Retrofit Hub 2" | "UA Ultra" | "all" | "controller";
 
 /* The webUI and the documentation renderer make use of additional metadata to surface only the feature options relevant for a particular device. These properties
  * are carried in the opaque `meta` channel that homebridge-plugin-utils forwards back to us without interpreting, and provide that metadata. Both the option and the
@@ -128,16 +128,14 @@ export const featureOptions: Record<string, AccessFeatureOption[]> = {
   // Hub options.
   "Hub": [
 
-    { choices: doorServiceChoices, default: true, defaultValue: "Automatic", description: "How the door is presented in HomeKit. Automatic presents a UA Gate as a garage door opener and every other hub as a lock; choose Lock or GarageDoorOpener to present the door that way whatever the hardware. The garage door opener is a momentary operator: opening and closing both pulse the door's relay, and the lock delay setting does not apply to it.", name: "Door.Service" },
+    { choices: doorServiceChoices, default: true, defaultValue: "Automatic", description: "How the door is presented in HomeKit. Automatic presents a UA Gate's vehicle gate as a garage door opener and every other door as a lock; choose Lock or GarageDoorOpener to present the door that way whatever the hardware. The garage door opener is a momentary operator: opening and closing both pulse the door's relay, and the lock delay setting does not apply to it.", name: "Door.Service" },
     { default: false, defaultValue: ACCESS_GARAGE_TRANSITION_DURATION, description: "Duration, in seconds, the door takes to open or close. When set, the garage door opener shows opening and closing while the door travels, and stopped when it is operated mid-travel. This setting applies to the garage door opener accessory and has no effect when the door is presented as a lock accessory.", name: "Door.TransitionDuration" },
     { default: false, defaultValue: ACCESS_DEVICE_UNLOCK_INTERVAL, description: "Delay, in minutes, before locking the door lock relay once it's been unlocked by HomeKit. If set to 0, it will remain unlocked indefinitely. This setting applies to the lock accessory and has no effect when the garage door opener accessory is selected. By default, the door lock relay will lock five seconds after unlocking.", name: "LockDelayInterval" },
     { default: false, description: "Add a switch accessory to control the door lock relay. This can be useful in automation scenarios where you want to work around HomeKit's security restrictions and trigger events when a lock or unlock event occurs. This works with both lock and garage door opener accessories.", name: "Lock.Trigger" },
     { default: true, description: "Add a doorbell accessory to handle doorbell ring events in HomeKit.", meta: { hasCapability: ["door_bell"] }, name: "Doorbell" },
     { default: false, description: "Add a switch accessory for automation scenarios that reflects doorbell ring events, and rings or cancels the doorbell through the official Access API when an API token is configured.", meta: { hasCapability: ["door_bell"] }, name: "Doorbell.Trigger" },
     { choices: "doorGuards", default: true, defaultValue: "", description: "Restrict doorbell ring events to the selected door guards, the Access users assigned to answer this door's calls; rings for any other door guard are ignored. Guards are listed by name when the controller is configured with an API token and by identifier otherwise, and a controller reached by its token alone lists every user. Each ring's door guard IDs are logged when debug logging is enabled.", meta: { hasCapability: ["door_bell"] }, multiple: true, name: "Doorbell.DoorGuards", scopes: ["device"] },
-    { choices: "hubSensors", default: true, defaultValue: ALL_CHOICES, description: "Add a contact sensor accessory for each selected sensor. The list offers the sensors this hub carries, and every one is selected by default.", meta: { choiceDomain: hubSensorChoices(), modelKey: hubSensorModels() }, multiple: true, name: "Sensors" },
-    { default: true, description: "Add a lock accessory for the side door (pedestrian gate) on UniFi Access Gate Hub devices.", meta: { modelKey: ["UA Gate"] }, name: "SideDoor" },
-    { default: false, description: "Add a switch accessory to control the side door lock. This can be useful in automation scenarios where you want to work around HomeKit's security restrictions for controlling locks.", group: "SideDoor", meta: { modelKey: ["UA Gate"] }, name: "SideDoor.Lock.Trigger" }
+    { choices: "hubSensors", default: true, defaultValue: ALL_CHOICES, description: "Add a contact sensor accessory for each selected sensor. The list offers the sensors this hub carries, and every one is selected by default.", meta: { choiceDomain: hubSensorChoices(), modelKey: hubSensorModels() }, multiple: true, name: "Sensors" }
   ],
 
   // Logging options.
@@ -175,6 +173,7 @@ const modelMap: Record<AccessModelKey, string> = {
   "UA Gate": "UniFi Access Gate",
   "UA Hub": "UniFi Access Hub",
   "UA Hub Door Mini": "UniFi Access Hub Door Mini",
+  "UA Retrofit Hub 2": "UniFi Access Retrofit Hub 2",
   "UA Ultra": "UniFi Access Ultra",
   "all": "",
   "controller": "Access controllers"

@@ -10,7 +10,7 @@ import type { HomebridgePluginLogging, LogFeatureArgs, MqttAvailabilityPayload, 
   Nullable, ValidServiceOptions, ValidServiceResult } from "homebridge-plugin-utils";
 import { MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, TimerRegistry, composeSignals, debugGatedLog, mqttTopic, notResponding, ownedName, prefixedLog,
   presenceChanged, resolveNameOverride, setAccessoryName, setServiceName, validService, watchServiceName } from "homebridge-plugin-utils";
-import { deviceDisplayName, deviceName, deviceSerial, recordAvailable, serialForm } from "../policy.ts";
+import { deviceDisplayName, deviceName, deviceSerial, recordAvailable } from "../policy.ts";
 import type { ACCESS_WEBHOOK_EVENTS } from "../settings.ts";
 import type { AccessAccessory } from "../types.ts";
 import type { AccessController } from "../controller/controller.ts";
@@ -29,13 +29,9 @@ export type AccessConsumedWebhookDelivery<K extends AccessConsumedWebhookEventNa
 /* The device-specific options and settings a device holds. What lives here is the user's stated preference, resolved once at configuration time...never a cached
  * reading of what the hardware reports, which every gate derives fresh from the evidence in hand so that a change in what the hardware says reaches the accessory
  * on its own.
- *
- * The side door hint is the exception the UA Gate earns, because that hardware drives two doors: the hint folds the fact that the device is a gate into the user's
- * setting for its second door.
  */
 export interface AccessHints {
 
-  hasSideDoor: boolean;
   logEvents: ReadonlySet<LogEventName>;
 
   /* The custom HomeKit name the user set for this device, trimmed, or null when they set none HomeKit can carry, as homebridge-plugin-utils' custom-name rule
@@ -103,18 +99,19 @@ export abstract class AccessBase {
 
   /* Configure the device information for HomeKit.
    *
-   * The hardware identity arrives as its own argument rather than being read from the record, because the record's identity member is optional and the accessory's
-   * is not: an accessory's serial number is frozen at adoption and every cache in the field is keyed by it, so it is the captured identity that belongs here and
-   * never whatever the live record happens to carry now.
+   * The serial number HomeKit shows is the device's identity - its hardware serial, with its port beside it for a door of a multi-door hub - so the doors of one
+   * hub show distinct serials, and the one a user reads in the Home app is the one a feature option and an MQTT topic address the device by. It arrives as its
+   * own argument rather than being composed from the record, because the identity is frozen at adoption, where the accessory is minted from it, and a live record
+   * can move under it.
    */
-  protected setInfo(accessory: AccessAccessory, device: AccessStateDevice, mac: string): boolean {
+  protected setInfo(accessory: AccessAccessory, device: AccessStateDevice, identity: DecoratedSerial): boolean {
 
     accessory.getService(this.hap.Service.AccessoryInformation)?.updateCharacteristic(this.hap.Characteristic.Manufacturer, "Ubiquiti Inc.");
 
     // Update the model information for this device. The resolution always answers something a user recognizes, so there is nothing to guard here.
     accessory.getService(this.hap.Service.AccessoryInformation)?.updateCharacteristic(this.hap.Characteristic.Model, this.controller.resolveDeviceModel(device));
 
-    accessory.getService(this.hap.Service.AccessoryInformation)?.updateCharacteristic(this.hap.Characteristic.SerialNumber, serialForm(mac));
+    accessory.getService(this.hap.Service.AccessoryInformation)?.updateCharacteristic(this.hap.Characteristic.SerialNumber, identity);
 
     if(device.firmware) {
 
@@ -150,7 +147,7 @@ export abstract class AccessDevice extends AccessBase {
   /* This device's identity for everything that addresses it by name: the feature-option scope every read on this device resolves at, the debug gate, the
    * deviation log, and the MQTT topic tail.
    *
-   * It is composed once from the admission record, so both halves of it - the hardware serial and an Enterprise port's qualifier - are frozen at adoption exactly
+   * It is composed once from the admission record, so both halves of it - the hardware serial and a door's port qualifier - are frozen at adoption exactly
    * as the hardware identity below is, and no read pays for the composition. An identity recomposed from the live record would move under an accessory whose
    * HomeKit identity was frozen at adoption, which is the drift the capture exists to make impossible.
    */
@@ -159,7 +156,7 @@ export abstract class AccessDevice extends AccessBase {
    *
    * The stored record's own identity member is optional - the official API's inventory names a device by an identifier that is not always address-shaped - and the
    * observe loop below reassigns that record on every tick, so an identity re-read from it could move under an accessory whose HomeKit identity was frozen at
-   * adoption. Every site that needs the hardware identity reads this captured value instead: the serial number characteristic and the accessory's own context.
+   * adoption. Every site that needs the hardware identity reads this captured value instead, the accessory's own context above all.
    */
   public readonly mac: string;
   // The device's live projection into the client's reduced state, and - for lock-capable hardware - the command-bearing view of the same device. The two are separate
@@ -182,9 +179,8 @@ export abstract class AccessDevice extends AccessBase {
   readonly #deviceController: AbortController;
   /* The parts held to the name the plugin owns for this device, keyed by service type and subtype (see #holdPartName). homebridge-plugin-utils makes room for a
    * subtype-less service by detaching and re-adding its subtyped siblings, which clears every listener a detached sibling carries, a watch included. The registry
-   * therefore assumes that a subtype-less part joins the accessory before its subtyped siblings are held, as the main door's lock does ahead of a UA Gate's side door
-   * lock: a configuration pass settles the main door first, and the verdict that adds its lock comes from the door's presentation option and the hub's capability,
-   * neither of which moves while the device stands.
+   * therefore assumes that a subtype-less part joins the accessory before a subtyped sibling of its own type is held, which holds by construction: the subtype-less
+   * parts are the door's lock or opener and the doorbell, and every subtyped part is a contact sensor or a switch.
    */
   readonly #ownedParts: Map<string, OwnedPart>;
 
@@ -206,7 +202,7 @@ export abstract class AccessDevice extends AccessBase {
     this.answering = notResponding({ errorClass: this.hap.HapStatusError, unavailable: () => !this.isAvailable });
     // Every hint at its neutral default, so the object is a complete and honest description of a device nothing has been configured for yet. configureHints() then
     // states each one the user's settings actually decide.
-    this.hints = { hasSideDoor: false, logEvents: new Set(), nameOverride: null, nameOwned: false };
+    this.hints = { logEvents: new Set(), nameOverride: null, nameOwned: false };
     this.hubProjection = hubProjection;
     this.id = deviceSerial(admission);
     this.listeners = new Map();
@@ -397,7 +393,7 @@ export abstract class AccessDevice extends AccessBase {
       }
     }
 
-    return this.setInfo(this.accessory, this.uda, this.mac);
+    return this.setInfo(this.accessory, this.uda, this.id);
   }
 
   /* Reconcile a part's presence on this device's accessory from one verdict, through homebridge-plugin-utils' gate with the accessory supplied and the part's name

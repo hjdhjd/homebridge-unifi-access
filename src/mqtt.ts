@@ -7,7 +7,6 @@ import { mqttAvailabilityEntry, mqttTopicCatalog } from "homebridge-plugin-utils
 // The headings the document groups the plugin's topics under, named once here because every entry below cites one and the renderer prints them as subheadings.
 const AVAILABILITY_GROUP = "Availability Topics";
 const DOOR_GROUP = "Door and Lock Topics";
-const SIDE_DOOR_GROUP = "Side Door Topics (UA Gate Only)";
 const TELEMETRY_GROUP = "Telemetry Topics";
 
 /* The plugin's whole MQTT topic surface, declared once and read from here by everything that spells a topic. Each publish and subscribe site takes its tail from
@@ -30,8 +29,9 @@ export const mqttTopics = mqttTopicCatalog({
   availability: { ...mqttAvailabilityEntry, devices: [ "allDevices", "controller" ], group: AVAILABILITY_GROUP },
   doorbell: { devices: ["doorbellHub"], get: "`true` will trigger a publish event of the current doorbell ring status.", group: DOOR_GROUP, label: "doorbell",
     publish: "`true` when ringing, `false` when the ring ends.", topic: "doorbell" },
-  dps: { devices: [ "ultra", "hub", "hubDoorMini", "gate", "enterprisePort" ], get: "`true` will trigger a publish event of the current door position sensor state.",
-    group: DOOR_GROUP, label: "door position sensor", publish: "`true` when open, `false` when closed, `unknown` if not wired. The door position sensor.", topic: "dps" },
+  dps: { devices: [ "ultra", "hub", "hubDoorMini", "gateDoor", "retrofitDoor", "enterpriseDoor" ],
+    get: "`true` will trigger a publish event of the current door position sensor state.", group: DOOR_GROUP, label: "door position sensor",
+    publish: "`true` when open, `false` when closed, `unknown` if not wired. The door position sensor.", topic: "dps" },
   lock: { devices: ["allHubs"], get: "`true` will trigger a publish event of the current lock state.", group: DOOR_GROUP, label: "lock",
     publish: "`true` when locked, `false` when unlocked.", set: "`true` to lock, `false` to unlock. On hubs other than UA Gate, locking requires a configured lock " +
       "delay interval - a door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.", topic: "lock" },
@@ -39,15 +39,6 @@ export const mqttTopics = mqttTopicCatalog({
   ren: { devices: ["hub"], group: DOOR_GROUP, label: "request to enter", publish: "`true` when open, `false` when closed. The request to enter sensor.", topic: "ren" },
   rex: { devices: [ "ultra", "hub", "hubDoorMini" ], group: DOOR_GROUP, label: "request to exit",
     publish: "`true` when open, `false` when closed. The request to exit sensor.", topic: "rex" },
-  sidedoorDps: { devices: ["gate"], get: "`true` will trigger a publish event of the current side door position sensor state.", group: SIDE_DOOR_GROUP,
-    label: "side door position sensor",
-    publish: "`true` when open, `false` when closed, `unknown` if not wired. The side door (pedestrian gate) position sensor.", topic: "sidedoor/dps" },
-  sidedoorLock: { devices: ["gate"], get: "`true` will trigger a publish event of the current side door lock state.", group: SIDE_DOOR_GROUP, label: "side door lock",
-    publish: "`true` when locked, `false` when unlocked. The side door lock state.",
-    set: "`true` to lock, `false` to unlock. This controls the side door lock relay.", topic: "sidedoor/lock" },
-  sidedoorUnlock: { devices: ["gate"], group: SIDE_DOOR_GROUP, label: "side door unlock",
-    publish: "A JSON describing who unlocked the side door and how. See [Unlock Attribution](#unlock-attribution) for additional documentation. Published only when " +
-      "`Controller.Webhooks` is enabled.", topic: "sidedoor/unlock" },
   tamper: { devices: ["tamperHub"], group: DOOR_GROUP, label: "tamper",
     publish: "`true` when tampering is detected, `false` when it is no longer detected, `unknown` when tampering alerts are turned off on the controller. The " +
       "tamper status.", topic: "tamper" },
@@ -71,10 +62,11 @@ export const mqttTopics = mqttTopicCatalog({
     allHubs: "All hubs",
     controller: "Controller",
     doorbellHub: "Hub with a doorbell",
-    enterprisePort: "Access Enterprise hub ports",
-    gate: "UA Gate",
+    enterpriseDoor: "Access Enterprise hub doors",
+    gateDoor: "UA Gate doors",
     hub: "UA Hub",
     hubDoorMini: "UA Hub Door Mini",
+    retrofitDoor: "UA Retrofit Hub doors",
     tamperHub: "Hub with tamper detection",
     ultra: "UA Ultra"
   }

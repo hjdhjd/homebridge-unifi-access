@@ -17,12 +17,12 @@ import { ACCESS_WEBHOOK_EVENTS, ACCESS_WEBHOOK_EVENT_LIST, PLATFORM_NAME, PLUGIN
 import { AccessAbortedError, AccessApiError, AccessCapabilityError, AccessClient, AccessDeclinedError, createStateStore } from "unifi-access";
 import type { AccessDeviceEntryConfig, AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessHub as AccessHubProjection,
   AccessStateDevice } from "unifi-access";
-import { Characteristic, GATE_DOOR_LOCK_RELAY, GATE_OPERATOR_RELAY, RESTORED_LINE, Service, configRows, doorsTopology, eventsFrom, gatePort, gatePorts, hubRecord,
+import { Characteristic, GATE_DOOR_LOCK_RELAY, GATE_OPERATOR_RELAY, RESTORED_LINE, Service, configRows, doorsTopology, eventsFrom, gatePort, hubRecord,
   makeControllerDouble, makePlatformDouble, makeTestAccessory, makeTestApi, runtime, savesOn, writesOn } from "../testing.helpers.ts";
 import { EventEmitter, getEventListeners, on } from "node:events";
 import type { FeatureOptionChoice, MqttPublishInit, MqttTopicEntry, RetiredTranslation } from "homebridge-plugin-utils";
 import { TestClock, TestMqttClient, capturingLog, formatLogEntry, hapStatus, linesAt, settle, triggerGet, triggerSet } from "homebridge-plugin-utils/testing";
-import { accessMethods, hubSensorChoices, logEventChoices, officialDeviceModel } from "../policy.ts";
+import { accessMethods, hubSensorChoices, logEventChoices } from "../policy.ts";
 import { featureOptionCategories, featureOptions } from "../options.ts";
 import { AccessHub } from "./hub.ts";
 import { AccessReservedNames } from "../types.ts";
@@ -34,29 +34,17 @@ import { mqttTopics } from "../mqtt.ts";
 import test from "node:test";
 import { translateRetiredOptions } from "../options-retired.ts";
 
-// The hub's own identities, the doors it drives, and the reader hanging off it. The hub's identifier, its main door, and the reader carry the identities the live
-// captures use; the hub's MAC address and its side door are synthetic.
+// The hub's own identities, the door it drives, and the reader hanging off it. The hub's identifier, its door, and the reader carry the identities the live captures
+// use; the hub's MAC address is synthetic.
 const HUB_ID = "74acb9d55b9c";
 const HUB_MAC = "aabbccddee01";
 // The identity the plugin addresses this hub by, written as a literal so the assertion proves the spelling rather than agreeing with whatever the composition answers.
 const HUB_SERIAL = "AABBCCDDEE01";
 const MAIN_DOOR = "740785e0-ef1d-4a2b-a720-3c8804feea9c";
-const SIDE_DOOR = "8f1a2b3c-4d5e-6f70-8192-a3b4c5d6e7f8";
-// The doors a rebind moves a gate's ports onto. The topology the harness stands up knows neither of them until an arm adds them.
-const NEW_MAIN = "b21c4d5e-6f70-4a2b-8193-c4d5e6f70819";
-const NEW_SIDE = "c32d5e6f-7081-4b3c-9204-d5e6f7081920";
-// Another hub's door in the controller's topology, which no binding of a gate's record names, so a gate handing it a role would drive a door it does not own.
-const OTHER_DOOR = "d43e6f70-8192-4c4d-a315-e6f708192a31";
 const READER_ID = "d8b3706bb73b";
 
 // What a binding the harness builds carries beside its port, unless an arm is about the name itself.
 const BINDING_NAME = "Test Door";
-
-// The doors the captured pair below serves, port 1's named like a side door and port 2's like a main gate, so names agreeing with the ports can never pass for them.
-const PEDESTRIAN_GATE = { name: "Pedestrian Gate", unique_id: MAIN_DOOR };
-const VEHICLE_GATE = { name: "Vehicle Gate", unique_id: SIDE_DOOR };
-const CAPTURE_DOORS = [ PEDESTRIAN_GATE, VEHICLE_GATE ];
-const CAPTURE_PORTS = gatePorts({ deviceId: HUB_ID, main: PEDESTRIAN_GATE, side: VEHICLE_GATE });
 
 // The identity every unlock this plugin sends names itself by, written as a literal so the assertions prove the spelling rather than agreeing with whatever the constant
 // behind them answers.
@@ -224,7 +212,7 @@ interface HubOptions {
   // The device roster the client's snapshot carries, keyed by unique_id, which is what the doorbell reader lookup searches.
   devices?: AccessStateDevice[];
   // A function value simulates the library's door handle throwing during the removal window, mirroring the #doorId getter's own guard.
-  doorId?: string | (() => never);
+  doorId?: string | (() => string);
   doorState?: AccessDoorStateEntry;
   /* The client's door state map, keyed by location id, which is the map every hub reads the doors it drives from. An arm names it to put the controller's
    * reading at odds with the relay rows its record carries, which is the only way an adoption-time disagreement can be expressed.
@@ -237,6 +225,10 @@ interface HubOptions {
   existing?: Service[];
   // A hub stood up with no door control surface at all, which is the state the base class admits through its optional handle.
   hubless?: boolean;
+  /* The hardware the hub's handle names it by: the record's own identity for a hub driving one door, which an arm naming none gets, and the hub's for one door of a
+   * hub driving several, whose record is its port's.
+   */
+  hubId?: string;
   // Keep what construction said rather than clearing it, for the arms about adoption's own sentences.
   keepAdoptionLines?: boolean;
   official?: boolean;
@@ -333,6 +325,7 @@ function makeHub(options: HubOptions = {}): HubHarness {
 
       return options.doorId ?? MAIN_DOOR;
     },
+    hubId: options.hubId ?? record.unique_id,
     setLockRule: async (rule: unknown, opts?: { doorId?: string }): Promise<void> => dispatch({ options: opts, rule, verb: "setLockRule" }),
     stop: async (opts?: { doorId?: string }): Promise<void> => dispatch({ options: opts, verb: "stop" }),
     unlock: async (opts?: { actor?: { id: string; name: string }; doorId?: string }): Promise<void> => dispatch({ options: opts, verb: "unlock" })
@@ -559,8 +552,8 @@ function makeHub(options: HubOptions = {}): HubHarness {
     live,
     loop: (): Promise<void> => loop(),
     mqtt,
-    mqttGet: async (tail: string): Promise<string | undefined> => mqtt.invokeGet(mqttGetTopic(HUB_SERIAL + "/" + tail)),
-    mqttSet: async (tail: string, value: string): Promise<void> => mqtt.invokeSet(mqttSetTopic(HUB_SERIAL + "/" + tail), value),
+    mqttGet: async (tail: string): Promise<string | undefined> => mqtt.invokeGet(mqttGetTopic(hub.id + "/" + tail)),
+    mqttSet: async (tail: string, value: string): Promise<void> => mqtt.invokeSet(mqttSetTopic(hub.id + "/" + tail), value),
     /* The device base's publish method is protected by design, so nothing outside the class hierarchy reaches it: this driver is the test's own hand on it, which
      * is what lets an arm issue a publish exactly as the hub's own code does.
      */
@@ -625,32 +618,21 @@ function sidePort(doorId: string): Record<string, unknown> {
   return portBinding("port2", doorId, GATE_DOOR_LOCK_RELAY);
 }
 
-// Teach a running gate's topology the doors a rebind moves its ports onto, because a door the topology lacks takes no role.
-function addReboundDoors(harness: HubHarness): void {
-
-  harness.doors.set(NEW_MAIN, { name: "New Main Gate", unique_id: NEW_MAIN });
-  harness.doors.set(NEW_SIDE, { name: "New Side Gate", unique_id: NEW_SIDE });
-}
-
-/* The sentence a gate over the captured pair writes at debug level on adoption, whichever door its side role landed on.
- *
- * @param sideDoor - The door the side role landed on, or none.
- *
- * @returns The line as the debug sink carries it.
+/* A UA Gate's vehicle gate, the door its port 1 drives, as a gate driving that one door presents it, with a credentialed client behind it, so an arm can count the
+ * requests a door command composes through the transport double and show there are none.
  */
-function resolutionOfCapture(sideDoor: string): string {
-
-  return LOG_PREFIX + "Gate doors resolved from the port bindings (Pedestrian Gate on port1 with " + GATE_OPERATOR_RELAY + " bound to " + MAIN_DOOR +
-    ", Vehicle Gate on port2 with " + GATE_DOOR_LOCK_RELAY + " bound to " + SIDE_DOOR +
-    ") to main door " + MAIN_DOOR + " and side door " + sideDoor + ".";
-}
-
-// A UA Gate with both of its doors discovered and a credentialed client behind it, so an arm can count the requests a door command composes through the transport
-// double and show there are none.
 function makeGate(options: HubOptions = {}): HubHarness {
 
-  return makeHub({ credentials: true, doors: [ { name: "Main Gate", unique_id: MAIN_DOOR }, { name: "Pedestrian Gate", unique_id: SIDE_DOOR } ],
-    record: testHub({ device_type: "UGT" }), ...options });
+  return makeHub({ credentials: true, record: testHub({ device_type: "UGT", extensions: [mainPort(MAIN_DOOR)] }), ...options });
+}
+
+/* A UA Gate's pedestrian door, the door its port 2 drives, with the same client behind it. It is one door of a gate driving both, so its record is its port's own
+ * and its handle names the gate's hardware, which is what tells it apart from a hub driving one door.
+ */
+function makePedestrianDoor(options: HubOptions = {}): HubHarness {
+
+  return makeHub({ credentials: true, hubId: HUB_ID, record: testHub({ device_type: "UGT", extensions: [sidePort(MAIN_DOOR)], source_id: "port2",
+    unique_id: "ext-port2" }), ...options });
 }
 
 // A door hub presenting its door as a garage door opener, which is the surface every momentary-operator arm drives.
@@ -705,10 +687,10 @@ function openerService(harness: HubHarness): Service {
   return service;
 }
 
-// The lock a hub configured, for its own door or for a UA Gate's side door.
-function lockService(harness: HubHarness, subtype?: string): Service {
+// The lock a hub configured for its own door.
+function lockService(harness: HubHarness): Service {
 
-  const service = harness.services.find(entry => (entry.UUID === Service.LockMechanism.UUID) && (entry.subtype === subtype));
+  const service = harness.services.find(entry => (entry.UUID === Service.LockMechanism.UUID) && !entry.subtype);
 
   assert.ok(service, "the hub should have configured a lock");
 
@@ -824,13 +806,13 @@ function pinDecline(enabled: boolean): AccessDeclinedError {
  */
 function topicPayloads(harness: HubHarness, tail: string): string[] {
 
-  return harness.publishes.filter(published => published.topic === (HUB_SERIAL + "/" + tail)).map(published => published.payload);
+  return harness.publishes.filter(published => published.topic === (harness.hub.id + "/" + tail)).map(published => published.payload);
 }
 
-// The same reading of a lock topic, the main door's unless the side door's is named.
-function lockPayloads(harness: HubHarness, tail = "lock"): string[] {
+// The same reading of the door's lock topic.
+function lockPayloads(harness: HubHarness): string[] {
 
-  return topicPayloads(harness, tail);
+  return topicPayloads(harness, "lock");
 }
 
 /* The availability statement a reachable hub makes once its adoption completes, as the harness records the call. Every reachable hub these arms stand up opens its
@@ -842,7 +824,7 @@ function lockPayloads(harness: HubHarness, tail = "lock"): string[] {
  */
 function adoptionStatement(harness: HubHarness): HubHarness["publishes"][number] {
 
-  return { init: { ifChanged: true, retain: true, signal: harness.hub.signal }, payload: "online", topic: HUB_SERIAL + "/availability" };
+  return { init: { ifChanged: true, retain: true, signal: harness.hub.signal }, payload: "online", topic: harness.hub.id + "/availability" };
 }
 
 /* Drive the broker double through one session and answer every publish that session recorded, in order. The lever's false-to-true edge is a session restored:
@@ -871,7 +853,7 @@ function restoreSession(mqtt: TestMqttClient): TestMqttPublish[] {
  */
 function restatedIn(session: readonly TestMqttPublish[]): [ string, string, boolean ][] {
 
-  return session.slice(2).map((entry): [ string, string, boolean ] => [ entry.topic.slice((HUB_SERIAL + "/").length), entry.payload.toString(), entry.retain ])
+  return session.slice(2).map((entry): [ string, string, boolean ] => [ entry.topic.slice(entry.topic.indexOf("/") + 1), entry.payload.toString(), entry.retain ])
     .sort(([left], [right]) => left.localeCompare(right));
 }
 
@@ -970,8 +952,8 @@ function unlockDelivery(options: { door?: string; doorName?: string } = {}): unk
   };
 }
 
-// A doorbell-completed delivery, which names its hub only through the ringing reader's own record.
-function doorbellDelivery(options: { hub?: string; reasonCode?: number } = {}): unknown {
+// A doorbell-completed delivery, which names its hub only through the ringing reader's own record, and the door the call was at through its location.
+function doorbellDelivery(options: { door?: string; hub?: string; reasonCode?: number } = {}): unknown {
 
   return {
 
@@ -979,7 +961,7 @@ function doorbellDelivery(options: { hub?: string; reasonCode?: number } = {}): 
 
       actor: null,
       device: { connected_hub_id: options.hub ?? HUB_ID, id: READER_ID, mac: "d8:b3:70:6b:b7:3b", name: "UA G2 PRO Black b73b" },
-      location: { id: MAIN_DOOR, location_type: "door", name: "Door Hub", up_id: "floor1" },
+      location: { id: options.door ?? MAIN_DOOR, location_type: "door", name: "Door Hub", up_id: "floor1" },
       // 105 is the controller's code for a call that timed out, which unifi-access glosses as such.
       object: { host_device_mac: "", reason_code: options.reasonCode ?? 105, request_id: "call1" }
     },
@@ -1116,117 +1098,26 @@ test("a hub inside its removal window answers null rather than throwing out of a
   assert.deepEqual(sibling.publishes.map(published => published.topic), [ HUB_SERIAL + "/availability", HUB_SERIAL + "/unlock" ]);
 });
 
-test("a UA Gate publishes its side door's unlocks under the side door's own topic", () => {
-
-  const gate = makeHub({
-
-    doors: [ { name: "Main Gate", unique_id: MAIN_DOOR }, { name: "Pedestrian Gate", unique_id: SIDE_DOOR } ],
-    record: testHub({ device_type: "UGT" })
-  });
-
-  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: SIDE_DOOR, doorName: "Pedestrian Gate" }));
-
-  assert.deepEqual(gate.publishes.map(published => published.topic), [ HUB_SERIAL + "/availability", HUB_SERIAL + "/sidedoor/unlock" ]);
-
-  // And the main gate still publishes on the main tail, so the two doors of one accessory stay told apart.
-  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR, doorName: "Main Gate" }));
-
-  assert.deepEqual(gate.publishes.map(published => published.topic), [ HUB_SERIAL + "/availability", HUB_SERIAL + "/sidedoor/unlock", HUB_SERIAL + "/unlock" ]);
-});
-
-/* A UA Gate whose relay rows report both doors secured, which is the seed every service below is configured from. An arm pairs it with a door state map that
- * disagrees, so what adoption pushed can be told apart from what the record alone would have rendered.
+/* A UA Gate's vehicle gate whose relay rows report it secured. An arm pairs it with a door state map that disagrees, so what adoption pushed can be told apart from
+ * what the record alone would have rendered: a gate door takes its first reading from its door's entry, and the relay rows are never read for it.
  */
 function securedGate(options: HubOptions = {}): HubHarness {
 
-  return makeGate({ ...options, record: testHub({ configs: relayRows({ [GATE_DOOR_LOCK_RELAY]: "off", [GATE_OPERATOR_RELAY]: "off" }), device_type: "UGT",
-    extensions: [ mainPort(MAIN_DOOR), sidePort(SIDE_DOOR) ] }) });
+  return makeGate({ ...options, record: testHub({ configs: configRows({ deviceId: HUB_ID, entries: { [GATE_OPERATOR_RELAY]: "off" }, tag: "hub_action" }),
+    device_type: "UGT", extensions: [mainPort(MAIN_DOOR)] }) });
 }
 
-// A gate's relay rows as a captured record carries them, under the tag the controller files them under.
-function relayRows(entries: Record<string, string>): AccessDeviceEntryConfig[] {
+test("a UA Gate door with no door state entry starts locked, and one whose entry names no lock reading starts locked too", () => {
 
-  return configRows({ deviceId: HUB_ID, entries, tag: "hub_action" });
-}
+  // The relay row reads unlocked, so a seed reading the relay rather than the door's own entry is a red test rather than an invisible pass.
+  const unseeded = makeGate({ options: ["Enable.Hub.Door.Service=Lock"], record: testHub({ configs: configRows({ deviceId: HUB_ID,
+    entries: { [GATE_OPERATOR_RELAY]: "on" }, tag: "hub_action" }), device_type: "UGT", extensions: [mainPort(MAIN_DOOR)] }) });
 
-/* A gate with no doors to discover, so a relay reading is all either lock has: every door taking a role would otherwise be seeded from the door-state map over it. The
- * main lock's reading proves the seed at construction, and the side lock's proves the seed where its service attaches.
- *
- * @param options            - What this arm varies.
- * @param options.configs    - The record's relay rows.
- * @param options.doors      - The topology's doors, none by default.
- * @param options.extensions - The record's port bindings.
- *
- * @returns The gate.
- */
-function seedGate(options: { configs: AccessDeviceEntryConfig[]; doors?: { name: string; unique_id: string }[]; extensions: Record<string, unknown>[] }): HubHarness {
+  assert.equal(lockService(unseeded).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
 
-  return makeGate({ doors: options.doors ?? [], options: ["Enable.Hub.Door.Service=Lock"],
-    record: testHub({ configs: options.configs, device_type: "UGT", extensions: options.extensions }) });
-}
+  const unread = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR } ]]) });
 
-// What a lock reads, the main door's unless the side door's subtype is named.
-function lockReading(harness: HubHarness, subtype?: string): unknown {
-
-  return lockService(harness, subtype).getCharacteristic(Characteristic.LockCurrentState).value;
-}
-
-test("a UA Gate seeds each lock from the relay its own port's binding names, whatever any other relay row says", () => {
-
-  const { SECURED, UNSECURED } = Characteristic.LockCurrentState;
-
-  // The operator and door-lock rows differ, and the row no port names disagrees with the door-lock row, so a side seed reading it reads the wrong way in each direction.
-  const secureMain = seedGate({ configs: relayRows({ [GATE_DOOR_LOCK_RELAY]: "on", [GATE_OPERATOR_RELAY]: "off", "output_oper2_relay": "off" }),
-    extensions: CAPTURE_PORTS });
-
-  assert.equal(lockReading(secureMain), SECURED);
-  assert.equal(lockReading(secureMain, AccessReservedNames.LOCK_DOOR_SIDE), UNSECURED);
-
-  const secureSide = seedGate({ configs: relayRows({ [GATE_DOOR_LOCK_RELAY]: "off", [GATE_OPERATOR_RELAY]: "on", "output_oper2_relay": "on" }),
-    extensions: CAPTURE_PORTS });
-
-  assert.equal(lockReading(secureSide), UNSECURED);
-  assert.equal(lockReading(secureSide, AccessReservedNames.LOCK_DOOR_SIDE), SECURED);
-
-  // The ports traded between the relays, so a seed holding a literal for the main door, which the captured pair happens to agree with, reads the wrong row.
-  const traded = seedGate({ configs: relayRows({ [GATE_DOOR_LOCK_RELAY]: "off", [GATE_OPERATOR_RELAY]: "on" }),
-    extensions: [ portBinding("port1", MAIN_DOOR, GATE_DOOR_LOCK_RELAY), portBinding("port2", SIDE_DOOR, GATE_OPERATOR_RELAY) ] });
-
-  assert.equal(lockReading(traded), SECURED);
-  assert.equal(lockReading(traded, AccessReservedNames.LOCK_DOOR_SIDE), UNSECURED);
-});
-
-test("a UA Gate lock whose port names no relay reads secured, and stays that way where no door ever takes its role", () => {
-
-  const { SECURED } = Characteristic.LockCurrentState;
-
-  /* One door on the controller and port 1 alone bound, so the side lock has no key, and every row a seed could reach for says otherwise. Nothing later corrects a wrong
-   * reading here, because the door-state rail walks only the doors that hold a role, which is why the delivery below proves more than the first read.
-   */
-  const gate = seedGate({ configs: relayRows({ [GATE_DOOR_LOCK_RELAY]: "on", [GATE_OPERATOR_RELAY]: "off", "output_oper2_relay": "on" }),
-    doors: [{ name: "Main Gate", unique_id: MAIN_DOOR }], extensions: [mainPort(MAIN_DOOR)] });
-
-  assert.equal(lockReading(gate, AccessReservedNames.LOCK_DOOR_SIDE), SECURED);
-
-  restateRecord(gate, { is_online: true });
-  deliverDoorState(gate, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" });
-
-  assert.equal(lockReading(gate, AccessReservedNames.LOCK_DOOR_SIDE), SECURED);
-
-  // No bindings and no doors at all leave both locks with no key, whatever the rows say.
-  const bare = seedGate({ configs: relayRows({ [GATE_DOOR_LOCK_RELAY]: "on", [GATE_OPERATOR_RELAY]: "on" }), extensions: [] });
-
-  assert.equal(lockReading(bare), SECURED);
-  assert.equal(lockReading(bare, AccessReservedNames.LOCK_DOOR_SIDE), SECURED);
-});
-
-test("a UA Gate lock whose port names a relay with no matching row reads unsecured", () => {
-
-  const { UNSECURED } = Characteristic.LockCurrentState;
-  const gate = seedGate({ configs: relayRows({ "output_aux_relay": "off" }), extensions: CAPTURE_PORTS });
-
-  assert.equal(lockReading(gate), UNSECURED);
-  assert.equal(lockReading(gate, AccessReservedNames.LOCK_DOOR_SIDE), UNSECURED);
+  assert.equal(lockService(unread).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
 });
 
 test("a UA Gate adopts its main door's lock from the door state map rather than leaving the record's reading in HomeKit", () => {
@@ -1245,35 +1136,13 @@ test("a UA Gate adopts its main door's lock from the door state map rather than 
   assert.deepEqual(gate.lines, []);
 });
 
-test("a UA Gate adopts its side door's lock and position from the door state map", () => {
-
-  /* Both side-door sources disagree with the record here: its relay row says secured while the map says unlocked, and its position sensor was configured closed
-   * from a gate with no side dps wiring while the map says open.
-   */
-  const gate = securedGate({ doorStates: new Map([[ SIDE_DOOR, { dps: "open", location_id: SIDE_DOOR, lock: "unlock" } ]]) });
-
-  assert.equal(lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE).getCharacteristic(Characteristic.LockCurrentState).value,
-    Characteristic.LockCurrentState.UNSECURED);
-  assert.equal(contactSensor(gate, AccessReservedNames.CONTACT_DPS_SIDE).getCharacteristic(Characteristic.ContactSensorState).value,
-    Characteristic.ContactSensorState.CONTACT_NOT_DETECTED);
-
-  assert.deepEqual(gate.publishes, [adoptionStatement(gate)]);
-  assert.deepEqual(gate.lines, []);
-});
-
 test("a UA Gate whose door state map agrees with its record adopts silently and renders the same reading", () => {
 
   // Both sources say the same thing, so each setter's early return is what runs...and the rendering must be identical to the disagreeing arms' starting point.
-  const gate = securedGate({ doorStates: new Map([
-
-    [ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR, lock: "lock" } ],
-    [ SIDE_DOOR, { dps: "close", location_id: SIDE_DOOR, lock: "lock" } ]
-  ]), options: ["Enable.Hub.Door.Service=Lock"] });
+  const gate = securedGate({ doorStates: new Map([[ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR, lock: "lock" } ]]), options: ["Enable.Hub.Door.Service=Lock"] });
 
   assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
-  assert.equal(lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE).getCharacteristic(Characteristic.LockCurrentState).value,
-    Characteristic.LockCurrentState.SECURED);
-  assert.equal(contactSensor(gate, AccessReservedNames.CONTACT_DPS_SIDE).getCharacteristic(Characteristic.ContactSensorState).value,
+  assert.equal(contactSensor(gate, AccessReservedNames.CONTACT_DPS).getCharacteristic(Characteristic.ContactSensorState).value,
     Characteristic.ContactSensorState.CONTACT_DETECTED);
 
   assert.deepEqual(gate.publishes, [adoptionStatement(gate)], "an adoption that told HomeKit nothing new must publish nothing but its availability");
@@ -1811,10 +1680,11 @@ test("an opener over wired terminal inputs refuses every characteristic but iden
     [ Service.ContactSensor, AccessReservedNames.CONTACT_REN ], [ Service.ContactSensor, AccessReservedNames.CONTACT_REX ] ]);
 });
 
-test("a UA Gate refuses every characteristic of both doors but identity on the verdict and answers on recovery", async () => {
+test("each door of a UA Gate refuses every characteristic but identity on the verdict and answers on recovery", async () => {
 
-  await assertCensus(makeGate({ options: ["Enable.Hub.SideDoor.Lock.Trigger"] }), [ [Service.GarageDoorOpener],
-    [ Service.LockMechanism, AccessReservedNames.LOCK_DOOR_SIDE ], [ Service.Switch, AccessReservedNames.SWITCH_LOCK_DOOR_SIDE_TRIGGER ] ]);
+  await assertCensus(makeGate({ options: ["Enable.Hub.Lock.Trigger"] }), [ [Service.GarageDoorOpener], [ Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER ] ]);
+  await assertCensus(makePedestrianDoor({ options: ["Enable.Hub.Lock.Trigger"] }), [ [Service.LockMechanism],
+    [ Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER ] ]);
 });
 
 test("a UA Ultra refuses its sensors' tamper status with the rest of it on the verdict and answers on recovery", async () => {
@@ -2013,12 +1883,12 @@ test("a hub with no door control surface refuses every door command with the one
   assert.deepEqual(gate.commands, []);
 });
 
-test("a UA Gate whose door was never discovered refuses its commands for the record it has no identity from", async () => {
+test("a UA Gate door whose handle names no door refuses its commands for the record it has no identity from", async () => {
 
-  /* A gate holding a control surface over an empty topology. Every refusal the preamble makes on its own account is behind it, so the only reason left is the one
-   * the door resolution could not answer.
+  /* A gate door holding a control surface whose handle names no door. Every refusal the preamble makes on its own account is behind it, so the only reason left is
+   * the one the door read could not answer.
    */
-  const gate = makeHub({ credentials: true, doors: [], record: testHub({ device_type: "UGT" }) });
+  const gate = makeGate({ doorId: "" });
 
   await gate.mqttSet("lock", "true");
   await settle();
@@ -2040,7 +1910,7 @@ test("a lock topic refuses a set whatever its value while the controller is lost
 
   gate.connection.isLost = true;
 
-  await assert.rejects(gate.mqttSet("sidedoor/lock", "false"), SET_REFUSED, "the side door's topic refuses");
+  await assert.rejects(gate.mqttSet("lock", "false"), SET_REFUSED, "the topic refuses");
   await assert.rejects(gate.mqttSet("lock", "maybe"), SET_REFUSED, "and the value is never read");
   await settle();
 
@@ -2355,13 +2225,12 @@ test("every MQTT registration carries its topic's own lifetime composed with the
 
   const gate = makeGate();
 
-  /* A UA Gate with a doorbell registers the whole topic surface: the doorbell, the door position, the lock in both directions, and the side door's lock in both
-   * directions and its position. Every registration carries a lifetime of its own composed with the device's, because each follows the control its topic
-   * describes, which the record can withdraw while the device stays.
+  /* A UA Gate's vehicle gate with a doorbell registers the whole topic surface, under its own identity: the doorbell, the door position, and the lock in both
+   * directions. Every registration carries a lifetime of its own composed with the device's, because each follows the control its topic describes, which the record
+   * can withdraw while the device stays.
    */
-  assert.deepEqual(gate.mqtt.subscriptions.map(entry => entry.topic).sort(), [ mqttGetTopic(HUB_SERIAL + "/doorbell"), mqttGetTopic(HUB_SERIAL + "/dps"),
-    mqttGetTopic(HUB_SERIAL + "/lock"), mqttSetTopic(HUB_SERIAL + "/lock"), mqttGetTopic(HUB_SERIAL + "/sidedoor/dps"),
-    mqttGetTopic(HUB_SERIAL + "/sidedoor/lock"), mqttSetTopic(HUB_SERIAL + "/sidedoor/lock") ].sort());
+  assert.deepEqual(gate.mqtt.subscriptions.map(entry => entry.topic).sort(), [ mqttGetTopic(HUB_SERIAL + "-PORT1/doorbell"), mqttGetTopic(HUB_SERIAL + "-PORT1/dps"),
+    mqttGetTopic(HUB_SERIAL + "-PORT1/lock"), mqttSetTopic(HUB_SERIAL + "-PORT1/lock") ].sort());
 
   for(const entry of gate.mqtt.subscriptions) {
 
@@ -2463,18 +2332,37 @@ test("a UA Hub restates each terminal input whose sensor stands with its termina
     [ "ren", "false", false ], [ "rex", "true", false ] ]);
 });
 
-test("a UA Gate restates both of its doors, and a gate whose side door is turned off restates its main door alone", () => {
+test("a UA Gate's vehicle gate restates its position and its lock, and its pedestrian door its position only where its sensor is wired", () => {
 
-  const gate = makeGate({ doorStates: new Map([ [ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ],
-    [ SIDE_DOOR, { dps: "close", location_id: SIDE_DOOR, lock: "lock" } ] ]), record: testHub({ configs: [ ...wiringRows({ "wiring_state_door-dps-neg": "on",
-    "wiring_state_door-dps-pos": "on" }), ...inputRows({ "input_door_dps": "off" }) ], device_type: "UGT" }) });
+  const gate = makeGate({ doorStates: new Map([[ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ]]) });
 
-  assert.deepEqual(restatedIn(restoreSession(gate.mqtt)), [ [ "dps", "true", false ], [ "lock", "false", false ], [ "sidedoor/dps", "false", false ],
-    [ "sidedoor/lock", "true", false ] ]);
+  assert.deepEqual(restatedIn(restoreSession(gate.mqtt)), [ [ "dps", "true", false ], [ "lock", "false", false ] ]);
 
-  const mainOnly = makeGate({ options: ["Disable.Hub.SideDoor"] });
+  const wired = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR, lock: "lock" } ]]) });
 
-  assert.deepEqual(restatedIn(restoreSession(mainOnly.mqtt)).map(([tail]) => tail), [ "dps", "lock" ]);
+  assert.deepEqual(restatedIn(restoreSession(wired.mqtt)), [ [ "dps", "false", false ], [ "lock", "true", false ] ]);
+
+  const unwired = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "none", location_id: MAIN_DOOR, lock: "lock" } ]]) });
+
+  assert.deepEqual(restatedIn(restoreSession(unwired.mqtt)).map(([tail]) => tail), ["lock"]);
+});
+
+test("a UA Gate's vehicle gate always carries its position sensor, and its pedestrian door carries one only where its own sensor is wired", () => {
+
+  // The vehicle gate's position is always reported, because its opener renders from it, so its sensor stands with nothing yet established about the door.
+  assert.ok(hasContactSensor(makeGate(), AccessReservedNames.CONTACT_DPS), "the vehicle gate's sensor stands on the gate alone");
+
+  // The pedestrian door is a door like any other: its sensor stands on its own door's evidence, and a sensor reported unwired or never reported stands nowhere.
+  assert.ok(hasContactSensor(makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR, lock: "lock" } ]]) }),
+    AccessReservedNames.CONTACT_DPS), "a wired pedestrian door carries its sensor");
+  assert.ok(!hasContactSensor(makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "none", location_id: MAIN_DOOR, lock: "lock" } ]]) }),
+    AccessReservedNames.CONTACT_DPS), "an unwired one carries none");
+  assert.ok(!hasContactSensor(makePedestrianDoor(), AccessReservedNames.CONTACT_DPS), "and nor does one nothing has been reported for");
+
+  // The vehicle gate is an opener and the pedestrian door a lock, each without a subtype.
+  assert.ok(makeGate().accessory.getService(Service.GarageDoorOpener));
+  assert.ok(makePedestrianDoor().accessory.getService(Service.LockMechanism));
+  assert.equal(makePedestrianDoor().accessory.getService(Service.GarageDoorOpener), undefined);
 });
 
 test("a UA Hub Door Mini, a UA Ultra with tamper detection, and an Enterprise hub port each restate the topics their hardware carries", () => {
@@ -2524,14 +2412,13 @@ test("the momentary topics are never restated, even mid-ring and after an attrib
 
   gate.emit("access.remote_view", ringPacket([]));
   gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR, doorName: "Main Gate" }));
-  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: SIDE_DOOR, doorName: "Pedestrian Gate" }));
 
   // The ring is still standing when the session begins, which is what makes this the sharpest moment to replay it by mistake.
   assert.equal(await gate.mqttGet("doorbell"), "true");
 
   const tails = restatedIn(restoreSession(gate.mqtt)).map(([tail]) => tail);
 
-  for(const momentary of [ "doorbell", "sidedoor/unlock", "telemetry", "unlock" ]) {
+  for(const momentary of [ "doorbell", "telemetry", "unlock" ]) {
 
     assert.ok(!tails.includes(momentary), "a replayed " + momentary + " is the event happening a second time, so it is never restated");
   }
@@ -2556,15 +2443,14 @@ test("a removed hub restates nothing on the next session", () => {
 
 test("every get topic answers exactly what the session restates on it", async () => {
 
-  const gate = makeGate({ doorStates: new Map([ [ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ],
-    [ SIDE_DOOR, { dps: "close", location_id: SIDE_DOOR, lock: "lock" } ] ]) });
+  const gate = makeGate({ doorStates: new Map([[ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ]]) });
   const hub = makeHub();
   const gateRestated = restatedIn(restoreSession(gate.mqtt)).map(([ tail, payload ]) => tail + "=" + payload);
   const hubRestated = restatedIn(restoreSession(hub.mqtt)).map(([ tail, payload ]) => tail + "=" + payload);
 
-  // The gate restates every held state topic it carries, its side door position unknown with nothing wired behind it, and the door hub its lock, carrying no
-  // position sensor. The momentary doorbell is never restated, which the arm about the momentary topics covers.
-  assert.deepEqual(gateRestated, [ "dps=true", "lock=false", "sidedoor/dps=unknown", "sidedoor/lock=true" ]);
+  // The gate restates every held state topic it carries, and the door hub its lock, carrying no position sensor. The momentary doorbell is never restated, which the
+  // arm about the momentary topics covers.
+  assert.deepEqual(gateRestated, [ "dps=true", "lock=false" ]);
   assert.deepEqual(hubRestated, ["lock=true"]);
 
   // Each get answers what the session restated on its topic. The gets are read after the session, so both answers describe the same held state.
@@ -2585,7 +2471,7 @@ function registrationCounts(harness: HubHarness): Record<string, number> {
 
   for(const { topic } of harness.mqtt.subscriptions) {
 
-    const tail = topic.slice((HUB_SERIAL + "/").length);
+    const tail = topic.slice(topic.indexOf("/") + 1);
 
     counts[tail] = (counts[tail] ?? 0) + 1;
   }
@@ -2674,30 +2560,6 @@ test("a door position nothing shows in HomeKit publishes, restates, and answers 
   assert.deepEqual(topicPayloads(opener, "dps"), ["true"], "while the position moving is published");
   assert.deepEqual(restatedIn(restoreSession(opener.mqtt)), [ [ "dps", "true", false ], [ "lock", "true", false ] ], "and restated");
   assert.equal(await opener.mqttGet("dps"), "true", "and answered");
-});
-
-test("a UA Gate whose side door position sensor is turned off publishes, restates, and answers nothing on that topic", async () => {
-
-  const gate = makeGate({ options: [listLess("Hub.Sensors", hubSensorChoices(), "SideDoorDPS")] });
-
-  deliverDoorState(gate, { dps: "open", location_id: SIDE_DOOR, lock: "lock" });
-
-  assert.ok(!hasContactSensor(gate, AccessReservedNames.CONTACT_DPS_SIDE), "the gate carries no side door position sensor");
-  assert.deepEqual(topicPayloads(gate, "sidedoor/dps"), [], "so the side door opening publishes nothing");
-  assert.ok(!restatedIn(restoreSession(gate.mqtt)).map(([tail]) => tail).includes("sidedoor/dps"), "and no session restates it");
-  await assert.rejects(gate.mqttGet("sidedoor/dps"), /no get registration's topic ends with/, "and nothing answers its get");
-});
-
-test("a UA Gate whose side door is turned off removes at adoption the side door position sensor its accessory was restored with, and nothing answers that " +
-  "topic", async () => {
-
-  const gate = makeGate({ existing: [carried(Service.ContactSensor, AccessReservedNames.CONTACT_DPS_SIDE)], keepAdoptionLines: true,
-    options: ["Disable.Hub.SideDoor"] });
-
-  assert.ok(!hasContactSensor(gate, AccessReservedNames.CONTACT_DPS_SIDE), "adoption removes the sensor a run with the side door on left on the accessory");
-  assert.equal(lineCount(gate, "Disabling the side door position sensor."), 1, "and says so once");
-  assert.ok(!restatedIn(restoreSession(gate.mqtt)).map(([tail]) => tail).includes("sidedoor/dps"), "so no session restates its topic");
-  await assert.rejects(gate.mqttGet("sidedoor/dps"), /no get registration's topic ends with/, "and nothing answers its get");
 });
 
 test("a terminal input whose sensor is turned off publishes and restates nothing, whatever its wiring reports", () => {
@@ -3115,36 +2977,34 @@ test("a UA Gate's MQTT lock topic closes the gate and then answers locked", asyn
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
 });
 
-test("a UA Gate's side door relocks through the close command, on its own MQTT topic and on its own automation trigger", async () => {
+test("a UA Gate's pedestrian door relocks through the close command, on its MQTT lock topic and on its lock automation trigger", async () => {
 
-  const gate = makeGate({ options: ["Enable.Hub.SideDoor.Lock.Trigger"] });
+  const door = makePedestrianDoor({ options: ["Enable.Hub.Lock.Trigger"] });
 
-  await gate.mqttSet("sidedoor/lock", "false");
+  await door.mqttSet("lock", "false");
   await settle();
-  await gate.mqttSet("sidedoor/lock", "true");
+  await door.mqttSet("lock", "true");
   await settle();
 
-  // The side door is named explicitly on both verbs, because the handle's own resolution answers with whichever of the gate's two doors the controller listed first.
-  assert.deepEqual(gate.commands, [ { options: { actor: UNLOCK_ACTOR, doorId: SIDE_DOOR }, verb: "unlock" }, { options: { doorId: SIDE_DOOR }, verb: "close" } ]);
-  assert.equal(await gate.mqttGet("sidedoor/lock"), "true");
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "false", "true" ], "the side door's own topic carried the whole window");
+  // The door is named explicitly on both verbs, as every gate command names its own door.
+  assert.deepEqual(door.commands, [ { options: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, verb: "unlock" }, { options: { doorId: MAIN_DOOR }, verb: "close" } ]);
+  assert.equal(await door.mqttGet("lock"), "true");
+  assert.deepEqual(lockPayloads(door), [ "false", "true" ], "the door's own topic carried the whole window");
 
   /* The close ended the window and said so, and the relock it cancelled would say the same thing again if it had survived. Counting the sentence rather than
-   * looking for its absence is what tells the close's own announcement from a relock firing on top of it.
+   * looking for its absence is what tells the close's own announcement from a relock firing on top of it. The pedestrian door calls itself the door.
    */
-  gate.clock.advance(RELOCK_DELAY_MS);
-  assert.equal(lineCount(gate, "Side door locked."), 1, "the close cancelled the side door's pending relock");
+  door.clock.advance(RELOCK_DELAY_MS);
+  assert.equal(lineCount(door, "Door locked."), 1, "the close cancelled the door's pending relock");
 
   // And the automation trigger reaches the same verb with the same door.
-  await triggerSet(switchService(gate, AccessReservedNames.SWITCH_LOCK_DOOR_SIDE_TRIGGER).getCharacteristic(Characteristic.On), false);
+  await triggerSet(switchService(door, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On), false);
 
-  assert.deepEqual(gate.commands.map(command => command.options), [ { actor: UNLOCK_ACTOR, doorId: SIDE_DOOR }, { doorId: SIDE_DOOR }, { doorId: SIDE_DOOR } ]);
-  assert.deepEqual(gate.commands.map(command => command.verb), [ "unlock", "close", "close" ]);
+  assert.deepEqual(door.commands.map(command => command.verb), [ "unlock", "close", "close" ]);
 
-  // That third close ended nothing: the side door was already secured, so it added no payload and said nothing a second time.
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "false", "true" ]);
-  assert.equal(lineCount(gate, "Side door locked."), 1);
-
+  // That third close ended nothing: the door was already secured, so it added no payload and said nothing a second time.
+  assert.deepEqual(lockPayloads(door), [ "false", "true" ]);
+  assert.equal(lineCount(door, "Door locked."), 1);
 });
 
 test("a UA Gate's own lock automation trigger closes the gate", async () => {
@@ -3290,7 +3150,7 @@ test("a close inside the window ends it once, and the relock it cancelled adds n
   assert.equal(lineCount(gate, "Gate locked."), 1);
 });
 
-test("a remote unlock opens the same window a command of ours does, on either of a gate's two doors", () => {
+test("a remote unlock opens the same window a command of ours does, on either door of a gate", () => {
 
   const gate = makeGate();
 
@@ -3311,16 +3171,23 @@ test("a remote unlock opens the same window a command of ours does, on either of
   assert.deepEqual(lockPayloads(gate), [ "false", "false", "true" ]);
   assert.equal(lineCount(gate, "Gate locked."), 1, "the replaced timer left exactly one relock to fire");
 
-  // The side door runs the whole window on its own topic and under its own name, ending on the relock nobody cancelled.
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: SIDE_DOOR });
+  // The pedestrian door, an accessory of its own, runs the whole window on its own topic and calls itself the door, ending on the relock nobody cancelled.
+  const door = makePedestrianDoor();
 
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["false"]);
-  assert.equal(lineCount(gate, "Side door unlocked."), 1);
+  door.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: MAIN_DOOR });
 
-  gate.clock.advance(RELOCK_DELAY_MS);
+  assert.deepEqual(lockPayloads(door), ["false"]);
+  assert.equal(lineCount(door, "Door unlocked."), 1);
 
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "false", "true" ]);
-  assert.equal(lineCount(gate, "Side door locked."), 1);
+  door.clock.advance(RELOCK_DELAY_MS);
+
+  assert.deepEqual(lockPayloads(door), [ "false", "true" ]);
+  assert.equal(lineCount(door, "Door locked."), 1);
+
+  // An unlock naming the gate's own hardware says nothing about which of its doors was unlocked, so a door of a gate driving both applies it to neither.
+  door.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: HUB_ID });
+
+  assert.deepEqual(lockPayloads(door), [ "false", "true" ]);
 });
 
 test("a gate ignores a remote unlock naming a door it does not drive", () => {
@@ -3330,8 +3197,7 @@ test("a gate ignores a remote unlock naming a door it does not drive", () => {
   // Every remote unlock on the controller reaches every gate under the one event name, so what a gate applies is settled by the door the packet names.
   gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: "another-door" });
 
-  assert.deepEqual(lockPayloads(gate), [], "a door this gate does not drive moves its main lock nowhere");
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [], "and its side door lock nowhere");
+  assert.deepEqual(lockPayloads(gate), [], "a door this gate does not drive moves its lock nowhere");
   assert.deepEqual(gate.lines, [], "and nothing is announced for it");
 });
 
@@ -3397,513 +3263,6 @@ test("a restated record with nothing changed writes nothing to any service and c
   }
 });
 
-test("a gate whose record rebinds its ports mid-run follows the rebind", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-
-  addReboundDoors(gate);
-
-  // What the controller has established about the door the main port is about to be bound to, which is what the seed of a moved identity reads.
-  gate.setDoorState({ dps: "open", location_id: NEW_MAIN, lock: "unlock" });
-
-  restateRecord(gate, { extensions: [ sidePort(NEW_SIDE), mainPort(NEW_MAIN) ] });
-
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED,
-    "the door the main port now names is seeded from the map");
-  assert.deepEqual(lockPayloads(gate), ["false"], "and the topic states that seed");
-  assert.equal(lineCount(gate, "Gate unlocked."), 0, "with no log line");
-
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "lock" });
-
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED,
-    "the identity the gate left behind is nobody's, so nothing delivered under it reaches the gate");
-
-  deliverDoorState(gate, { dps: "close", location_id: NEW_MAIN, lock: "lock" });
-
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED,
-    "while the door it moved onto reaches it through the rail as every reading does");
-  assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
-
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: NEW_SIDE });
-
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "true", "false" ], "the side port's new door is owned from the rebind on");
-  assert.equal(lineCount(gate, "Side door unlocked."), 1);
-
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: SIDE_DOOR });
-
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "true", "false" ], "and the one it left behind owns nothing");
-
-  // Each announcement names the door the binding gave the role by the name the topology carries for it.
-  assert.equal(lineCount(gate, "The gate's main door is now New Main Gate."), 1);
-  assert.equal(lineCount(gate, "The gate's side door is now New Side Gate."), 1);
-});
-
-test("a gate announces each door whose identity moved by its topology name, and a record whose bindings did not move is silent", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-
-  // The two roles swapped over the doors the topology knows, so each announcement can be read for the name it renders rather than for the identity behind it.
-  restateRecord(gate, { extensions: [ mainPort(SIDE_DOOR), sidePort(MAIN_DOOR) ] });
-
-  assert.equal(lineCount(gate, "The gate's main door is now Pedestrian Gate."), 1, "a moved identity is announced under the name the topology carries for it");
-  assert.equal(lineCount(gate, "The gate's side door is now Main Gate."), 1);
-  assert.equal(gate.lines.length, 2, "and nothing else is said for the pass that moved them");
-
-  restateRecord(gate, { extensions: [ mainPort(SIDE_DOOR), sidePort(MAIN_DOOR) ] });
-
-  assert.equal(gate.lines.length, 2, "a record whose bindings did not move moves no identity, so it says nothing");
-  assert.deepEqual(lockPayloads(gate), ["true"], "and only the pass that moved the role states its seed");
-});
-
-test("a gate whose side door binding is withdrawn says so once and keeps the side door's services at their last reading", () => {
-
-  // A topology of one door at adoption, so the side role is the binding's to name or to withhold.
-  const gate = makeGate({ doors: [{ name: "Main Gate", unique_id: MAIN_DOOR }], options: ["Enable.Hub.Door.Service=Lock"] });
-
-  addReboundDoors(gate);
-  restateRecord(gate, { extensions: [ mainPort(MAIN_DOOR), sidePort(NEW_SIDE) ] });
-
-  assert.equal(lineCount(gate, "The gate's side door is now New Side Gate."), 1, "the binding names a side door the topology never resolved");
-
-  restateRecord(gate, { extensions: [mainPort(MAIN_DOOR)] });
-
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's side door; its accessories keep the last state they showed."), 1,
-    "and the binding going is warned, because a role nothing occupies is not a role the gate can drive");
-  assert.ok(lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE), "the side door's lock is option-gated, so it stands where the user asked for it");
-
-  deliverDoorState(gate, { dps: "open", location_id: NEW_SIDE, lock: "unlock" });
-
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["true"], "and nothing delivered under the withdrawn identity moves it");
-
-  restateRecord(gate, { extensions: [mainPort(MAIN_DOOR)] });
-
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's side door; its accessories keep the last state they showed."), 1,
-    "a role that was already vacant did not move, so the warning is not repeated");
-});
-
-test("a rebind retires the relock window opened for the door that left the role", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-
-  addReboundDoors(gate);
-
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: MAIN_DOOR });
-
-  assert.deepEqual(lockPayloads(gate), ["false"], "the unlock opens the window");
-  assert.equal(lineCount(gate, "Gate unlocked."), 1);
-
-  gate.setDoorState({ dps: "open", location_id: NEW_MAIN, lock: "unlock" });
-  restateRecord(gate, { extensions: [ sidePort(NEW_SIDE), mainPort(NEW_MAIN) ] });
-
-  assert.deepEqual(lockPayloads(gate), [ "false", "false" ], "the topic states the seed of the door that took the role");
-
-  gate.clock.advance(RELOCK_DELAY_MS);
-
-  assert.deepEqual(lockPayloads(gate), [ "false", "false" ], "a window of ours belongs to the door it was opened for, so it leaves with that door");
-  assert.equal(lineCount(gate, "Gate locked."), 0, "and fires against neither the door that took the role nor the one that left it");
-
-  deliverDoorState(gate, { dps: "close", location_id: NEW_MAIN, lock: "lock" });
-
-  assert.deepEqual(lockPayloads(gate), [ "false", "false", "true" ], "the controller's own report of the new door still reaches it through the rail");
-  assert.equal(lineCount(gate, "Gate locked."), 1);
-});
-
-test("a role moving past adoption states each moved door's seeded lock state with no log line, and adoption and a pass that moved nothing stay silent", () => {
-
-  const gate = makeGate({ keepAdoptionLines: true, options: ["Enable.Hub.Door.Service=Lock"] });
-
-  assert.deepEqual([ lockPayloads(gate), lockPayloads(gate, "sidedoor/lock") ], [ [], [] ], "adoption stays silent");
-
-  addReboundDoors(gate);
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: MAIN_DOOR });
-  restateRecord(gate, { extensions: [ mainPort(NEW_MAIN), sidePort(NEW_SIDE) ] });
-  restateRecord(gate, { extensions: [ mainPort(MAIN_DOOR), sidePort(NEW_SIDE) ] });
-
-  // The window opened for the main door is retired by the move away, so the door's return seeds it locked, which is the reading a subscriber would otherwise never hear.
-  assert.deepEqual(lockPayloads(gate), [ "false", "true", "true" ], "the window's unlock, then each move's seed");
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["true"], "the side door's one move states its own topic");
-  assert.equal(lineCount(gate, "Gate locked."), 0, "with no log line");
-
-  restateRecord(gate, { extensions: [ mainPort(MAIN_DOOR), sidePort(NEW_SIDE) ] });
-
-  assert.equal(lockPayloads(gate).length, 3, "and a pass that moved nothing states nothing");
-});
-
-test("a gate whose record has left the state drives no doors through its removal wait, and keeps its roles for a record that returns", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-  const record = gate.live.record;
-
-  // A record reading offline still stands, so the gate still drives its doors, which is where a read of the verdict rather than the record would go quiet too soon.
-  gate.live.record = testHub({ device_type: "UGT", is_online: false });
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "unlock" });
-
-  assert.deepEqual(lockPayloads(gate), ["false"], "an offline record's door still answers");
-
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "lock" });
-  gate.publishes.length = 0;
-
-  const linesBefore = gate.lines.length;
-
-  gate.live.record = undefined;
-
-  deliverDoorState(gate, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" });
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: SIDE_DOOR });
-  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR }));
-
-  assert.deepEqual([ lockPayloads(gate), lockPayloads(gate, "sidedoor/lock"), topicPayloads(gate, "dps"), topicPayloads(gate, "unlock") ], [ [], [], [], [] ],
-    "no door-state delivery, remote unlock or webhook delivery reaches a topic");
-  assert.deepEqual(gate.lines.slice(linesBefore), [], "or the log");
-
-  gate.live.record = record;
-  restateRecord(gate, {});
-
-  assert.deepEqual(gate.lines.slice(linesBefore), [], "the returning record moves no role");
-  assert.deepEqual(guessLines(gate), [], "and guesses none");
-
-  deliverDoorState(gate, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" });
-
-  assert.deepEqual(lockPayloads(gate), ["false"], "and the door answers again");
-});
-
-test("a gate whose bindings sit on neither of its ports keeps each door in its role, whichever order the controller delivers the bindings in", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-
-  /* Neither binding is on a port that names a role, so the main door stays the one the record's location names and the side door the one the topology names like a side
-   * door, in both delivery orders. Each carries relay data, so the arms decide this rather than the hold. A rule taking the main door from the first binding delivered
-   * would announce the side door on the first restatement and the main door's return on the second.
-   */
-  const extensions = [ portBinding("port3", SIDE_DOOR, "output_aux_relay"), portBinding("port4", MAIN_DOOR, "output_aux_relay") ];
-
-  restateRecord(gate, { extensions });
-
-  assert.equal(gate.lines.length, 0, "bindings that identify no role move no door");
-
-  restateRecord(gate, { extensions: [...extensions].reverse() });
-
-  assert.equal(gate.lines.length, 0, "and the same bindings delivered in the other order move none either");
-
-  // The main door is still the one the location names, so readings delivered under it reach the gate's lock in both directions.
-  deliverDoorState(gate, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" });
-
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
-
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "lock" });
-
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED,
-    "the main door never left the door the location names");
-});
-
-test("a gate carrying a third binding beside port 1 and port 2 takes its roles from those ports", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-
-  addReboundDoors(gate);
-
-  /* Each port names its own role, whatever else the record binds. The third binding is delivered first and names the door the side role is leaving, so a rule trusting
-   * the first binding delivered, or counting the bindings beside the side door's, would land somewhere else or read the pair as a guess.
-   */
-  restateRecord(gate, { extensions: [ portBinding("port3", SIDE_DOOR, "output_aux_relay"), mainPort(NEW_MAIN), sidePort(NEW_SIDE) ] });
-
-  assert.equal(lineCount(gate, "The gate's main door is now New Main Gate."), 1, "the main door follows its port");
-  assert.equal(lineCount(gate, "The gate's side door is now New Side Gate."), 1, "the side door follows its port");
-  assert.equal(gate.lines.length, 2, "and nothing else moves");
-  assert.deepEqual(guessLines(gate), [], "and the pair is trusted, third binding or not");
-});
-
-test("a gate whose record binds two of the controller's doors takes its roles from them, so another hub's door its location names takes neither", () => {
-
-  /* The topology lists another hub's door first, under a name the main arm matches, and the record's location names it. The bindings carry the names of the doors
-   * they serve and no port, so neither identifies a role, and the arms below the ports choose among the gate's two bound doors alone.
-   */
-  const gate = makeGate({ doors: [ { name: "Front Door", unique_id: OTHER_DOOR }, { name: "Main Gate", unique_id: MAIN_DOOR },
-    { name: "Pedestrian Gate", unique_id: SIDE_DOOR } ], options: ["Enable.Hub.Door.Service=Lock"], record: testHub({ device_type: "UGT",
-    extensions: [ gatePort({ deviceId: HUB_ID, doorId: MAIN_DOOR, name: "Main Gate" }), gatePort({ deviceId: HUB_ID, doorId: SIDE_DOOR, name: "Pedestrian Gate" }) ],
-    location_id: OTHER_DOOR }) });
-
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: OTHER_DOOR });
-
-  assert.deepEqual(lockPayloads(gate), [], "an unlock of the other hub's door reaches neither of the gate's locks");
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), []);
-
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: MAIN_DOOR });
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: SIDE_DOOR });
-
-  assert.deepEqual(lockPayloads(gate), ["false"], "while the gate's own main door holds the main role");
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["false"], "and its own side door the side role");
-});
-
-/* A gate's port bindings as each of its resolution sentences renders them. The bindings the harness builds all carry one name, and a binding naming no port reads as
- * unnamed.
- *
- * @param bindings - Each binding as its port and the door it is bound to, in delivered order.
- *
- * @returns The rendered bindings, or none.
- */
-function renderedBindings(bindings: [ string | undefined, string, string? ][]): string {
-
-  return bindings.length ? bindings.map(([ port, doorId, relayKey ]) => BINDING_NAME + " on " + (port ?? "an unnamed port") + " with " +
-    (relayKey ?? "an unnamed relay") + " bound to " + doorId).join(", ") : "none";
-}
-
-/* The sentence a gate writes at debug level for one resolution of its doors that its bindings named, as the debug sink carries it: the bindings it resolved from
- * and the door each role landed on.
- *
- * @param bindings - Each binding as its port and the door it is bound to, in delivered order.
- * @param mainDoor - The door the main role landed on, or none.
- * @param sideDoor - The door the side role landed on, or none.
- *
- * @returns The line as the debug sink carries it.
- */
-function resolution(bindings: [ string, string, string ][], mainDoor: string, sideDoor: string): string {
-
-  return LOG_PREFIX + "Gate doors resolved from the port bindings (" + renderedBindings(bindings) + ") to main door " + mainDoor + " and side door " + sideDoor + ".";
-}
-
-/* The warning a gate writes for one resolution of its doors that guessed a role, as a user reads it: the door each role landed on and the record inputs behind
- * them. Each door is spelled as the gate renders it, by its topology name with its identity beside it, by its identity alone, or as no door.
- *
- * @param options          - The resolution to render.
- * @param options.bindings - Each binding as its port and the door it is bound to, in delivered order.
- * @param options.device   - The record's embedded door, as rendered.
- * @param options.location - The record's location, as rendered.
- * @param options.main     - The door the main role landed on, as rendered.
- * @param options.side     - The door the side role landed on, as rendered.
- *
- * @returns The sentence, without the logger's own prefix.
- */
-function guessWarning(options: { bindings: [ string | undefined, string, string? ][]; device: string; location: string; main: string; side: string }): string {
-
-  return "Unable to tell this gate's doors apart from its port bindings, so its main door was matched to " + options.main + " and its side door to " +
-    options.side + ". If both are right, there is nothing to do. The port bindings are " + renderedBindings(options.bindings) + ", the device's door is " +
-    options.device + ", and its location is " + options.location + ".";
-}
-
-/* Every guess a gate has warned, oldest first, which is how a pass that warned one is told from a pass that warned none whatever the guess named.
- *
- * @param harness - The gate to read.
- *
- * @returns The guess warnings in the debug sink.
- */
-function guessLines(harness: HubHarness): string[] {
-
-  return harness.debugs.filter(line => line.startsWith(LOG_PREFIX + "Unable to tell this gate's doors apart"));
-}
-
-/* Every resolution a gate has written at debug level, oldest first, which is how a pass that said one is told from a pass that said none.
- *
- * @param harness - The gate to read.
- *
- * @returns The resolution lines in the debug sink.
- */
-function resolutionLines(harness: HubHarness): string[] {
-
-  return harness.debugs.filter(line => line.startsWith(LOG_PREFIX + "Gate doors resolved"));
-}
-
-test("a gate whose roles were guessed warns once, whatever the log level, naming each door chosen and the record inputs behind it", () => {
-
-  const gate = makeGate({ keepAdoptionLines: true, options: ["Enable.Hub.Door.Service=Lock"] });
-  const mainGate = "Main Gate (" + MAIN_DOOR + ")";
-  const pedestrianGate = "Pedestrian Gate (" + SIDE_DOOR + ")";
-  const adoption = guessWarning({ bindings: [], device: "no door", location: mainGate, main: mainGate, side: pedestrianGate });
-
-  // The record binds nothing, so adoption takes the main door from the location and the side door from its name, and the user is told without debug logging.
-  assert.equal(warnCount(gate, adoption), 1, "adoption warns the guess once");
-
-  restateRecord(gate, {});
-
-  assert.deepEqual(guessLines(gate), [LOG_PREFIX + adoption], "a pass that moved no role warns nothing");
-
-  // Port 1 on its operator relay and port 2 on its door-lock relay name both roles, so the rebind moves them without a guess.
-  addReboundDoors(gate);
-  restateRecord(gate, { extensions: [ mainPort(NEW_MAIN), sidePort(NEW_SIDE) ] });
-
-  assert.equal(lineCount(gate, "The gate's main door is now New Main Gate."), 1, "the rebind moves the main role");
-  assert.deepEqual(guessLines(gate), [LOG_PREFIX + adoption], "and warns nothing");
-
-  /* The bindings go while the side door leaves the topology, so the main role stays where it is held and the side role goes with its door, because a record saying
-   * nothing fills nothing. A pass that moved only the side role still guessed, and the record's embedded door, which the topology lacks, is named by its identity alone.
-   */
-  gate.doors.delete(NEW_SIDE);
-  restateRecord(gate, { door: { unique_id: NEW_SIDE }, extensions: [] });
-
-  assert.equal(warnCount(gate, guessWarning({ bindings: [], device: NEW_SIDE, location: mainGate, main: "New Main Gate (" + NEW_MAIN + ")", side: "no door" })), 1,
-    "the guess names each door as the topology knows it");
-
-  // A binding naming no port identifies nothing, and it says so in the line, while the door it binds is all the arms can choose among.
-  restateRecord(gate, { door: { unique_id: NEW_SIDE }, extensions: [portBinding(undefined, MAIN_DOOR)] });
-
-  assert.equal(warnCount(gate, guessWarning({ bindings: [[ undefined, MAIN_DOOR ]], device: NEW_SIDE, location: mainGate, main: mainGate, side: "no door" })), 1,
-    "the port a binding does not name is said as such");
-});
-
-test("a gate says what its bindings resolved to on every pass that moved a role, adoption included, as a warning when it guessed a role and at debug level " +
-  "otherwise, and nothing on a pass that moved none", () => {
-
-  const gate = makeGate({ keepAdoptionLines: true, options: [ "Enable.Hub.Door.Service=Lock", "Enable.Log.Debug" ] });
-  const adoption = guessWarning({ bindings: [], device: "no door", location: "Main Gate (" + MAIN_DOOR + ")", main: "Main Gate (" + MAIN_DOOR + ")",
-    side: "Pedestrian Gate (" + SIDE_DOOR + ")" });
-
-  /* Adoption moves every role off the empty seed, so a fresh start carries its own evidence. The record binds nothing, so both roles are guessed and the evidence
-   * is the warning in place of the debug line. A line held back for a pass that follows would leave this at zero.
-   */
-  assert.equal(warnCount(gate, adoption), 1, "adoption says what the record resolved to");
-  assert.deepEqual(resolutionLines(gate), [], "as the warning alone");
-
-  // A device update that moves nothing says nothing, so a debug-enabled log does not repeat the resolution on every restatement.
-  restateRecord(gate, {});
-
-  assert.deepEqual(resolutionLines(gate), [], "a pass that moved no role adds no line");
-  assert.deepEqual(guessLines(gate), [LOG_PREFIX + adoption], "and repeats no warning");
-
-  const rebind = resolution([ [ "port2", NEW_SIDE, GATE_DOOR_LOCK_RELAY ], [ "port1", NEW_MAIN, GATE_OPERATOR_RELAY ] ], NEW_MAIN, NEW_SIDE);
-
-  addReboundDoors(gate);
-  restateRecord(gate, { extensions: [ sidePort(NEW_SIDE), mainPort(NEW_MAIN) ] });
-
-  assert.deepEqual(resolutionLines(gate), [rebind], "a rebind that moved both roles says what each binding named and where each role landed");
-
-  // The main door alone moves back while the side door stays, so a pass counts as moved when any role moved rather than when the last role it read did.
-  restateRecord(gate, { extensions: [ sidePort(NEW_SIDE), mainPort(MAIN_DOOR) ] });
-
-  assert.deepEqual(resolutionLines(gate), [ rebind, resolution([ [ "port2", NEW_SIDE, GATE_DOOR_LOCK_RELAY ], [ "port1", MAIN_DOOR, GATE_OPERATOR_RELAY ] ], MAIN_DOOR,
-    NEW_SIDE) ],
-  "a pass that moved one role says so as well");
-  assert.deepEqual(guessLines(gate), [LOG_PREFIX + adoption], "and passes whose bindings named both roles warn nothing");
-});
-
-test("a gate says what its bindings resolved to when a role is withdrawn, which moves no door into it", () => {
-
-  // A topology of one door at adoption, so the side role is the binding's to name or to withhold.
-  const gate = makeGate({ doors: [{ name: "Main Gate", unique_id: MAIN_DOOR }], keepAdoptionLines: true,
-    options: [ "Enable.Hub.Door.Service=Lock", "Enable.Log.Debug" ] });
-  const mainGate = "Main Gate (" + MAIN_DOOR + ")";
-
-  // The record binds nothing, so adoption guesses its main door from the location and warns it.
-  assert.equal(warnCount(gate, guessWarning({ bindings: [], device: "no door", location: mainGate, main: mainGate, side: "no door" })), 1,
-    "adoption says the side role holds no door");
-
-  const arrival = resolution([ [ "port1", MAIN_DOOR, GATE_OPERATOR_RELAY ], [ "port2", NEW_SIDE, GATE_DOOR_LOCK_RELAY ] ], MAIN_DOOR, NEW_SIDE);
-
-  addReboundDoors(gate);
-  restateRecord(gate, { extensions: [ mainPort(MAIN_DOOR), sidePort(NEW_SIDE) ] });
-
-  assert.deepEqual(resolutionLines(gate), [arrival], "the side door alone arrives");
-
-  /* The side door's binding goes while the main door stays, so no door moves into any role. The withdrawal still changed a role, which is what earns the line...a
-   * line keyed to the doors that moved in would stay silent here. Port 1 alone identifies neither door, so the roles are a guess again and the line is the warning.
-   */
-  restateRecord(gate, { extensions: [mainPort(MAIN_DOOR)] });
-
-  assert.equal(warnCount(gate, guessWarning({ bindings: [[ "port1", MAIN_DOOR, GATE_OPERATOR_RELAY ]], device: "no door", location: mainGate, main: mainGate,
-    side: "no door" })), 1,
-  "and its withdrawal is said as well");
-  assert.deepEqual(resolutionLines(gate), [arrival], "as the warning alone");
-});
-
-test("a gate whose side door preference is off still trusts a good pair, and its main door stays on port 1", () => {
-
-  // The names point the other way, and the preference leaves the basis and the main role where the pair puts them.
-  const gate = makeGate({ doors: CAPTURE_DOORS, keepAdoptionLines: true, options: [ "Disable.Hub.SideDoor", "Enable.Log.Debug" ],
-    record: testHub({ device_type: "UGT", extensions: CAPTURE_PORTS }) });
-
-  assert.deepEqual(guessLines(gate), [], "the pair is trusted whichever roles are in scope");
-  assert.deepEqual(resolutionLines(gate), [resolutionOfCapture("none")]);
-});
-
-test("a gate whose port bindings settle its roles names each door once at adoption, at info level, and a guessed gate names none", () => {
-
-  const adoption = "The gate's main door is Pedestrian Gate and its side door is Vehicle Gate.";
-
-  // Every line in the adoption's form, which a later pass's "is now" line shares an opening with and is told apart from by the word that follows.
-  const adoptionLines = (harness: HubHarness): string[] => harness.lines.filter(line => line.startsWith(LOG_PREFIX + "The gate's main door is ") &&
-    !line.startsWith(LOG_PREFIX + "The gate's main door is now "));
-  const gate = makeGate({ doors: CAPTURE_DOORS, keepAdoptionLines: true, options: ["Enable.Log.Debug"],
-    record: testHub({ device_type: "UGT", extensions: CAPTURE_PORTS }) });
-
-  // Each door is named as the topology carries it, while the bindings evidence stays beside it at debug level, which is also where a demoted line would land.
-  assert.equal(lineCount(gate, adoption), 1, "a trusted adoption names each door once");
-  assert.deepEqual(gate.debugs.filter(line => line.includes("The gate's main door is")), [], "at info level alone");
-  assert.deepEqual(resolutionLines(gate), [resolutionOfCapture(SIDE_DOOR)], "beside the bindings evidence");
-
-  // A rebind moving both roles is a pass past adoption, so it says each move through its own line and no adoption line, for the doors it left or those it took.
-  addReboundDoors(gate);
-  restateRecord(gate, { extensions: [ mainPort(NEW_MAIN), sidePort(NEW_SIDE) ] });
-
-  assert.equal(lineCount(gate, "The gate's main door is now New Main Gate."), 1, "the rebind moves the main role");
-  assert.equal(lineCount(gate, "The gate's side door is now New Side Gate."), 1, "and the side role");
-  assert.deepEqual(adoptionLines(gate), [LOG_PREFIX + adoption], "and says no adoption line for the doors it moved to");
-
-  const mainOnly = makeGate({ doors: CAPTURE_DOORS, keepAdoptionLines: true, options: ["Disable.Hub.SideDoor"],
-    record: testHub({ device_type: "UGT", extensions: CAPTURE_PORTS }) });
-
-  assert.deepEqual(adoptionLines(mainOnly), [LOG_PREFIX + "The gate's main door is Pedestrian Gate."], "a side door out of scope leaves the main door alone to name");
-
-  // The default gate binds nothing, so its roles are a guess, and the guess's warning is what names its doors.
-  const guessed = makeGate({ keepAdoptionLines: true });
-
-  assert.equal(guessLines(guessed).length, 1, "the default gate guesses its roles");
-  assert.deepEqual(guessed.lines.filter(line => line.includes("The gate's main door is")), [], "and a guessed adoption names no door at info level");
-
-  // A single-door hub and a reader resolve no gate doors at all.
-  for(const harness of [ makeHub({ keepAdoptionLines: true }), makeHub({ keepAdoptionLines: true, record: testHub({ capabilities: ["is_reader"] }) }) ]) {
-
-    assert.deepEqual(harness.lines.filter(line => line.includes("The gate's main door is")), [], "a hub that is no gate names no gate door");
-  }
-});
-
-test("a gate whose side role stands vacant fills it from a door a later record with no relay data binds, which warns once, and from nothing else", () => {
-
-  const gate = makeGate({ doors: [{ name: "Main Gate", unique_id: MAIN_DOOR }], keepAdoptionLines: true,
-    options: [ "Enable.Hub.Door.Service=Lock", "Enable.Log.Debug" ] });
-
-  assert.equal(guessLines(gate).length, 1, "adoption finds no door for the side role");
-
-  // The topology learned a door, and a record saying nothing still fills nothing with it.
-  gate.doors.set(SIDE_DOOR, { name: "Beta", unique_id: SIDE_DOOR });
-  restateRecord(gate, { extensions: [] });
-
-  assert.equal(lineCount(gate, "The gate's side door is now Beta."), 0);
-  assert.equal(guessLines(gate).length, 1, "a pass that moved nothing says nothing");
-
-  // Main holds and no door holds the side role, and a vacant role is not a held one, so the door the record binds fills it through the two-door arm.
-  const bareBindings = [ portBinding("port3", MAIN_DOOR), portBinding("port4", SIDE_DOOR) ];
-
-  restateRecord(gate, { extensions: bareBindings });
-
-  assert.equal(lineCount(gate, "The gate's side door is now Beta."), 1);
-  assert.equal(guessLines(gate).length, 2, "and the guess that filled it warns");
-
-  restateRecord(gate, { extensions: bareBindings });
-
-  assert.equal(guessLines(gate).length, 2, "while the next pass moves nothing and says nothing");
-});
-
-/* A gate stood up on the record a real state store holds. The harness's restatement spreads over the record it holds, which can neither leave a member standing the way
- * the library's merge does nor remove one the way a refresh does, so a delivery these arms make goes through the library's own classifier and reducer, and only a record
- * the reducer moved reaches the hub, which is how the device's record loop behaves.
- *
- * Port 1 sits on the door named like a side door and port 2 on the door named like a main gate, because names agreeing with the ports would let a gate that lost its held
- * roles land on the same answer.
- *
- * @param doors - The topology's doors, the capture's two by default.
- *
- * @returns The gate and the store behind it.
- */
-function storedGate(doors = CAPTURE_DOORS): { gate: HubHarness; store: ReturnType<typeof createStateStore> } {
-
-  const store = createStateStore({});
-
-  store.applyRefreshDocuments({ controller: null, topology: gateDocument(testHub({ device_type: "UGT", extensions: CAPTURE_PORTS, location_id: "building" }), doors) });
-
-  const gate = makeGate({ doors, keepAdoptionLines: true, options: [ "Enable.Hub.Door.Service=Lock", "Enable.Log.Debug" ],
-    record: store.snapshot().devices.get(HUB_ID) as AccessStateDevice & { mac: string } });
-
-  return { gate, store };
-}
-
 // The topology document a refresh hands the store, with the gate's record under the first of the doors.
 function gateDocument(record: Record<string, unknown>, doors: { name: string; unique_id: string }[]): ReturnType<typeof doorsTopology> {
 
@@ -3926,29 +3285,6 @@ function deliverDeviceUpdate(store: ReturnType<typeof createStateStore>, data: R
   assert.ok(event, "the captured shape must classify as something the library models");
 
   store.dispatch(event);
-}
-
-/* Hand the hub what its record loop would: the store's record and the device update behind it, only when the store's reference moved.
- *
- * @param gate  - The gate to hand it to.
- * @param store - The store behind that gate.
- *
- * @returns Whether a pass ran.
- */
-function followStore(gate: HubHarness, store: ReturnType<typeof createStateStore>): boolean {
-
-  const record = store.snapshot().devices.get(HUB_ID);
-
-  if(!record || Object.is(record, gate.hub.uda)) {
-
-    return false;
-  }
-
-  gate.hub.uda = record;
-  gate.live.record = record;
-  gate.emit(HUB_ID, { event: ACCESS_DEVICE_UPDATE_EVENT });
-
-  return true;
 }
 
 /* A door hub over a real store, adopted on the record that store holds, so the verdict reads what the library's own reducer leaves on it. The record loop stays unrun
@@ -3981,197 +3317,31 @@ function deliverV2(store: ReturnType<typeof createStateStore>, data: Record<stri
   store.dispatch(event);
 }
 
-// Every announcement that a door moved into a role, which is what a held role never makes.
-function roleArrivals(gate: HubHarness): string[] {
-
-  return gate.lines.filter(line => line.includes(" is now "));
-}
-
-/* How an arm reads a role: whether an unlock of that door reaches that role's topic, which only the door holding the role does.
- *
- * @param gate - The gate to read.
- * @param door - The door to unlock.
- * @param tail - The topic of the role asked about.
- *
- * @returns Whether the role answered.
- */
-function roleAnswersUnlock(gate: HubHarness, door: string, tail: string): boolean {
-
-  const before = lockPayloads(gate, tail).length;
-
-  gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: door });
-
-  return lockPayloads(gate, tail).length > before;
-}
-
-test("a gate trusting its pair at adoption says so at debug level and warns nothing, through the real store", () => {
-
-  const { gate } = storedGate();
-
-  assert.deepEqual(guessLines(gate), []);
-  assert.deepEqual(resolutionLines(gate), [resolutionOfCapture(SIDE_DOOR)]);
-});
-
-test("a delivery carrying no extensions beside a changed member leaves the relay data standing, so a gate moves nothing", () => {
-
-  const { gate, store } = storedGate();
-
-  deliverDeviceUpdate(store, { is_online: false });
-
-  assert.equal(followStore(gate, store), true, "the changed member runs a pass");
-  assert.equal(gate.hub.uda.extensions?.length, CAPTURE_PORTS.length, "over bindings the merge never touched");
-  assert.deepEqual(roleArrivals(gate), []);
-  assert.deepEqual(guessLines(gate), []);
-});
-
-test("a delivery whose rows carry no relay data moves no role, though it trades the ports", () => {
-
-  const { gate, store } = storedGate();
-
-  deliverDeviceUpdate(store, { extensions: [ portBinding("port1", SIDE_DOOR, undefined, "Vehicle Gate"),
-    portBinding("port2", MAIN_DOOR, undefined, "Pedestrian Gate") ] });
-
-  assert.equal(followStore(gate, store), true);
-  assert.deepEqual(roleArrivals(gate), [], "the record names no relay, so it has nothing to identify a door with");
-  assert.deepEqual(guessLines(gate), []);
-  assert.equal(roleAnswersUnlock(gate, MAIN_DOOR, "lock"), true, "and the main door is where port 1 stood when it last carried relay data");
-});
-
-test("a delivery emptying the extensions moves no role", () => {
-
-  const { gate, store } = storedGate();
-
-  deliverDeviceUpdate(store, { extensions: [] });
-
-  assert.equal(followStore(gate, store), true);
-  assert.deepEqual(roleArrivals(gate), []);
-  assert.deepEqual(guessLines(gate), []);
-});
-
-test("a refresh whose record carries no extensions moves no role", () => {
-
-  const { gate, store } = storedGate();
-
-  store.applyRefreshDocuments({ controller: null, topology: gateDocument(testHub({ device_type: "UGT", location_id: "building" }), CAPTURE_DOORS) });
-
-  assert.equal(followStore(gate, store), true);
-  assert.equal(gate.hub.uda.extensions, undefined, "the refresh takes the record whole, so the bindings are gone from it");
-  assert.deepEqual(roleArrivals(gate), []);
-  assert.deepEqual(guessLines(gate), []);
-});
-
-test("a delivery restating what the store holds moves no record, so a gate runs no pass", () => {
-
-  const { gate, store } = storedGate();
-
-  deliverDeviceUpdate(store, { extensions: CAPTURE_PORTS });
-
-  assert.equal(followStore(gate, store), false);
-});
-
-test("a delivery with no relay data holds both roles over three doors, where two would let the two-door arm land on a held side door by coincidence", () => {
-
-  const { gate, store } = storedGate([ { name: "Alpha", unique_id: OTHER_DOOR }, { name: "Beta", unique_id: MAIN_DOOR }, { name: "Gamma", unique_id: SIDE_DOOR } ]);
-
-  deliverDeviceUpdate(store, { extensions: [] });
-
-  assert.equal(followStore(gate, store), true);
-  assert.deepEqual(roleArrivals(gate), [], "either role moving says so");
-  assert.equal(roleAnswersUnlock(gate, MAIN_DOOR, "lock"), true, "the held main door stays the main door");
-  assert.equal(roleAnswersUnlock(gate, SIDE_DOOR, "sidedoor/lock"), true, "the held side door stays the side door");
-});
-
-test("a delivery with relay data that disagrees moves the roles a gate holds", () => {
-
-  const { gate, store } = storedGate();
-
-  deliverDeviceUpdate(store, { extensions: gatePorts({ deviceId: HUB_ID, main: VEHICLE_GATE, side: PEDESTRIAN_GATE }) });
-
-  assert.equal(followStore(gate, store), true);
-  assert.deepEqual(roleArrivals(gate), [ LOG_PREFIX + "The gate's main door is now Vehicle Gate.", LOG_PREFIX + "The gate's side door is now Pedestrian Gate." ]);
-  assert.deepEqual(guessLines(gate), [], "because the record says so through its relays");
-});
-
-test("a bare delivery naming one known door withdraws a held role outside it, under the warning", () => {
-
-  const { gate, store } = storedGate();
-
-  deliverDeviceUpdate(store, { extensions: [portBinding("port1", MAIN_DOOR, undefined, "Pedestrian Gate")] });
-
-  assert.equal(followStore(gate, store), true);
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's side door; its accessories keep the last state they showed."), 1);
-  assert.equal(guessLines(gate).length, 1, "and the pass that moved it was a guess");
-  assert.equal(roleAnswersUnlock(gate, SIDE_DOOR, "sidedoor/lock"), false, "so the door that left owns nothing");
-  assert.equal(roleAnswersUnlock(gate, MAIN_DOOR, "lock"), true, "while the door the record named stays the main door");
-});
-
-// A gate with port 2 alone on its side door, whose location names that door too, so every arm that could reach for it has to pass it over.
-function vacantGate(options: string[] = ["Enable.Hub.Door.Service=Lock"]): HubHarness {
-
-  return makeGate({ doors: CAPTURE_DOORS, keepAdoptionLines: true, options: [ ...options, "Enable.Log.Debug" ],
-    record: testHub({ device_type: "UGT", extensions: [sidePort(SIDE_DOOR)], location_id: SIDE_DOOR }) });
-}
-
-test("a gate binding port 2 alone adopts with no main door, and says so", () => {
-
-  const vehicleGate = "Vehicle Gate (" + SIDE_DOOR + ")";
-
-  assert.deepEqual(guessLines(vacantGate()), [LOG_PREFIX + guessWarning({ bindings: [[ "port2", SIDE_DOOR, GATE_DOOR_LOCK_RELAY ]], device: "no door",
-    location: vehicleGate, main: "no door",
-    side: vehicleGate })]);
-});
-
-test("a gate with no main door refuses both lock commands and sends the library nothing", async () => {
-
-  const gate = vacantGate();
-  const errorsBefore = gate.errors.length;
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-  await gate.mqttSet("lock", "true");
-  await settle();
-
-  assert.deepEqual(gate.commands, []);
-  assert.deepEqual(gate.requests, []);
-  assert.deepEqual(gate.errors.slice(errorsBefore), [ LOG_PREFIX + "Unable to unlock the gate. The controller reports no door for it.",
-    LOG_PREFIX + "Unable to close the gate. The controller reports no door for it." ]);
-});
-
-test("a gate with no main door refuses an opener write and puts the characteristic back", async () => {
-
-  const gate = vacantGate(["Enable.Hub.Door.Service=GarageDoorOpener"]);
-
-  await writeTarget(gate, Characteristic.TargetDoorState.OPEN);
-
-  assert.deepEqual(gate.commands, []);
-  assert.deepEqual(gate.errors, [LOG_PREFIX + "Unable to unlock the gate. The controller reports no door for it."]);
-
-  gate.clock.advance(REVERT_DELAY_MS);
-  await settle();
-
-  assert.equal(openerService(gate).getCharacteristic(Characteristic.TargetDoorState).value, Characteristic.TargetDoorState.CLOSED);
-  assert.equal(openerService(gate).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSED);
-});
-
-/* Close a gate standing open, take its main door away mid-travel and write again, which halts a travel with no door for a stop to name.
+/* Close a gate standing open, take its door away mid-travel and write again, which halts a travel with no door for a stop to name.
  *
  * @param options - The feature options the gate runs under.
  *
  * @returns The gate, having taken that second write.
  */
-async function haltWithNoMainDoor(options: string[]): Promise<HubHarness> {
+async function haltWithNoDoor(options: string[]): Promise<HubHarness> {
 
-  const gate = makeGate({ doorState: STANDING_OPEN, keepAdoptionLines: true, options });
+  const door = { present: true };
+  const gate = makeGate({ doorId: (): string => {
+
+    if(door.present) {
+
+      return MAIN_DOOR;
+    }
+
+    throw new ReferenceError("The device no longer drives exactly one door.");
+  }, doorState: STANDING_OPEN, keepAdoptionLines: true, options });
 
   await writeTarget(gate, Characteristic.TargetDoorState.CLOSED);
 
   assert.deepEqual(gate.commands.map(command => command.verb), ["close"]);
 
-  // The main door leaves the topology and a bare port 2 is all the record binds, so nothing is left to hold the main role.
-  gate.doors.delete(MAIN_DOOR);
-  restateRecord(gate, { extensions: [portBinding("port2", SIDE_DOOR)], location_id: SIDE_DOOR });
-
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's main door; its accessories keep the last state they showed."), 1);
+  // The gate's door leaves it mid-travel, which is how its handle reads once Access unassigns the door.
+  door.present = false;
 
   await writeTarget(gate, Characteristic.TargetDoorState.OPEN);
 
@@ -4180,9 +3350,9 @@ async function haltWithNoMainDoor(options: string[]): Promise<HubHarness> {
   return gate;
 }
 
-test("a gate whose main door goes mid-travel sends no stop, says why at debug level, and lets the travel run out", async () => {
+test("a gate whose door goes mid-travel sends no stop, says why at debug level, and lets the travel run out", async () => {
 
-  const gate = await haltWithNoMainDoor(["Enable.Log.Debug"]);
+  const gate = await haltWithNoDoor(["Enable.Log.Debug"]);
   const current = openerService(gate).getCharacteristic(Characteristic.CurrentDoorState);
 
   assert.equal(warnCount(gate, "Unable to halt the gate. The controller reports no door for it."), 1);
@@ -4197,238 +3367,12 @@ test("a gate whose main door goes mid-travel sends no stop, says why at debug le
   assert.equal(current.value, Characteristic.CurrentDoorState.OPEN, "and the travel's expiry still ends it");
 });
 
-test("a gate whose main door goes mid-travel says nothing about the halt without debug logging", async () => {
+test("a gate whose door goes mid-travel says nothing about the halt without debug logging", async () => {
 
-  const gate = await haltWithNoMainDoor([]);
+  const gate = await haltWithNoDoor([]);
 
   // The log double takes debug output and warnings in one sink, so only a run with debug logging off tells them apart, and this line is debug output.
   assert.equal(warnCount(gate, "Unable to halt the gate. The controller reports no door for it."), 0);
-});
-
-test("a gate with no main door still sends its side door's commands, naming that door", async () => {
-
-  const gate = vacantGate();
-
-  await gate.mqttSet("sidedoor/lock", "false");
-  await settle();
-  await gate.mqttSet("sidedoor/lock", "true");
-  await settle();
-
-  assert.deepEqual(gate.commands, [ { options: { actor: UNLOCK_ACTOR, doorId: SIDE_DOOR }, verb: "unlock" }, { options: { doorId: SIDE_DOOR }, verb: "close" } ]);
-});
-
-/* Stand a gate up with no main door and hand it a later record, from which that role fills: the line says so, the side role stays where it was, and a lock command names
- * the door that arrived.
- *
- * @param extensions - The bindings the later record carries.
- */
-async function assertMainDoorArrives(extensions: Record<string, unknown>[]): Promise<void> {
-
-  const gate = vacantGate();
-
-  restateRecord(gate, { extensions });
-
-  assert.equal(lineCount(gate, "The gate's main door is now Pedestrian Gate."), 1);
-  assert.equal(lineCount(gate, "The gate's side door is now Vehicle Gate."), 0);
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-
-  assert.deepEqual(gate.commands, [{ options: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, verb: "unlock" }]);
-}
-
-test("a gate with no main door takes the door port 1 arrives on, says so, and sends that door's commands", async () => {
-
-  await assertMainDoorArrives(CAPTURE_PORTS);
-});
-
-test("a gate with no main door takes the door a record with no relay data binds, says so, and sends that door's commands", async () => {
-
-  // Such a record keeps the held side door, and the other door it binds is free for the vacant role.
-  await assertMainDoorArrives([ portBinding("port3", MAIN_DOOR), portBinding("port4", SIDE_DOOR) ]);
-});
-
-test("a gate with no main door stays without one through a record binding nothing, and its lock still refuses", async () => {
-
-  const gate = vacantGate();
-  const errorsBefore = gate.errors.length;
-
-  restateRecord(gate, { extensions: [] });
-
-  assert.equal(lineCount(gate, "The gate's main door is now Pedestrian Gate."), 0);
-  assert.equal(guessLines(gate).length, 1, "a pass that moved nothing says nothing");
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-
-  assert.deepEqual(gate.commands, []);
-  assert.deepEqual(gate.errors.slice(errorsBefore), [LOG_PREFIX + "Unable to unlock the gate. The controller reports no door for it."]);
-});
-
-// Another hub's door, listed first and named as the arm of the role under test would prefer it, beside the capture's doors.
-const OTHER_HUB_MAIN = { name: "Other Hub Main Gate", unique_id: OTHER_DOOR };
-const OTHER_HUB_SIDE = { name: "Other Hub Side Door", unique_id: OTHER_DOOR };
-
-test("a gate whose port 1 lost its door stays without a main door through a refresh with no bindings, though another hub's door reads as a main gate", async () => {
-
-  const doors = [ OTHER_HUB_MAIN, PEDESTRIAN_GATE, VEHICLE_GATE ];
-  const { gate, store } = storedGate(doors);
-  const errorsBefore = gate.errors.length;
-
-  deliverDeviceUpdate(store, { extensions: [ portBinding("port1", "lost-door", GATE_OPERATOR_RELAY, "Pedestrian Gate"),
-    portBinding("port2", SIDE_DOOR, GATE_DOOR_LOCK_RELAY, "Vehicle Gate") ] });
-
-  assert.equal(followStore(gate, store), true);
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's main door; its accessories keep the last state they showed."), 1);
-
-  store.applyRefreshDocuments({ controller: null, topology: gateDocument(testHub({ device_type: "UGT", location_id: "building" }), doors) });
-
-  assert.equal(followStore(gate, store), true);
-  assert.equal(gate.hub.uda.extensions, undefined, "the refresh takes the record whole, so the bindings are gone from it");
-  assert.deepEqual(roleArrivals(gate), [], "a record saying nothing fills nothing");
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-
-  assert.deepEqual(gate.commands, [], "and the lock refuses rather than reaching the other hub's door");
-  assert.deepEqual(gate.errors.slice(errorsBefore), [LOG_PREFIX + "Unable to unlock the gate. The controller reports no door for it."]);
-});
-
-test("a gate whose port 2 lost its door stays without a side door through a refresh with no bindings, though another hub's door reads as a side door", async () => {
-
-  const doors = [ OTHER_HUB_SIDE, PEDESTRIAN_GATE, VEHICLE_GATE ];
-  const { gate, store } = storedGate(doors);
-
-  deliverDeviceUpdate(store, { extensions: [ portBinding("port1", MAIN_DOOR, GATE_OPERATOR_RELAY, "Pedestrian Gate"),
-    portBinding("port2", "lost-door", GATE_DOOR_LOCK_RELAY, "Vehicle Gate") ] });
-
-  assert.equal(followStore(gate, store), true);
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's side door; its accessories keep the last state they showed."), 1);
-
-  store.applyRefreshDocuments({ controller: null, topology: gateDocument(testHub({ device_type: "UGT", location_id: "building" }), doors) });
-
-  assert.equal(followStore(gate, store), true);
-  assert.deepEqual(roleArrivals(gate), [], "a record saying nothing fills nothing");
-
-  await gate.mqttSet("sidedoor/lock", "false");
-  await settle();
-
-  assert.deepEqual(gate.commands, [], "and the side lock refuses rather than reaching the other hub's door");
-});
-
-test("a gate that adopted with no doors stays without a role through a record saying nothing, says nothing, refuses, and takes the doors a record names", async () => {
-
-  const gate = makeGate({ doors: [], keepAdoptionLines: true, options: ["Enable.Hub.Door.Service=Lock"],
-    record: testHub({ device_type: "UGT", location_id: MAIN_DOOR }) });
-  const errorsBefore = gate.errors.length;
-
-  gate.doors.set(MAIN_DOOR, PEDESTRIAN_GATE);
-  gate.doors.set(SIDE_DOOR, VEHICLE_GATE);
-  restateRecord(gate, { extensions: [] });
-
-  assert.deepEqual(roleArrivals(gate), [], "a record saying nothing fills nothing, though the topology learned its doors");
-  assert.deepEqual(guessLines(gate), [], "and a pass that moved nothing says nothing");
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-
-  assert.deepEqual(gate.commands, []);
-  assert.deepEqual(gate.errors.slice(errorsBefore), [LOG_PREFIX + "Unable to unlock the gate. The controller reports no door for it."]);
-
-  restateRecord(gate, { extensions: CAPTURE_PORTS });
-
-  assert.equal(lineCount(gate, "The gate's main door is now Pedestrian Gate."), 1);
-  assert.equal(lineCount(gate, "The gate's side door is now Vehicle Gate."), 1);
-});
-
-test("a gate adopting a record with no bindings still guesses its doors across the controller", () => {
-
-  const gate = makeGate({ doors: [ OTHER_HUB_MAIN, PEDESTRIAN_GATE, VEHICLE_GATE ], keepAdoptionLines: true, options: ["Enable.Hub.Door.Service=Lock"],
-    record: testHub({ device_type: "UGT", location_id: "building" }) });
-
-  assert.deepEqual(guessLines(gate), [LOG_PREFIX + guessWarning({ bindings: [], device: "no door", location: "building", main: "Other Hub Main Gate (" + OTHER_DOOR + ")",
-    side: "Pedestrian Gate (" + MAIN_DOOR + ")" })]);
-});
-
-test("a working gate whose port 1 comes to name an unknown door gives up the main role mid-window, keeps its side door, and seeds the door that arrives", async () => {
-
-  const gate = makeGate({ doors: [ PEDESTRIAN_GATE, VEHICLE_GATE, { name: "Lobby", unique_id: OTHER_DOOR } ], options: ["Enable.Hub.Door.Service=Lock"],
-    record: testHub({ device_type: "UGT", extensions: CAPTURE_PORTS }) });
-  const mainLock = lockService(gate).getCharacteristic(Characteristic.LockCurrentState);
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-
-  restateRecord(gate, { extensions: [ portBinding("port1", "lost-door", GATE_OPERATOR_RELAY), portBinding("port2", SIDE_DOOR, GATE_DOOR_LOCK_RELAY),
-    portBinding("port3", OTHER_DOOR, "output_aux_relay") ] });
-
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's main door; its accessories keep the last state they showed."), 1);
-  assert.equal(mainLock.value, Characteristic.LockCurrentState.UNSECURED);
-
-  gate.clock.advance(RELOCK_DELAY_MS);
-  await settle();
-
-  assert.equal(mainLock.value, Characteristic.LockCurrentState.UNSECURED, "the window left with its door");
-  assert.deepEqual(lockPayloads(gate), ["false"]);
-
-  await gate.mqttSet("sidedoor/lock", "false");
-  await settle();
-
-  assert.equal((gate.commands.at(-1)?.options as { doorId?: string }).doorId, SIDE_DOOR);
-
-  gate.setDoorState({ dps: "close", location_id: MAIN_DOOR, lock: "lock" });
-  restateRecord(gate, { extensions: CAPTURE_PORTS });
-
-  assert.equal(lineCount(gate, "The gate's main door is now Pedestrian Gate."), 1);
-  assert.equal(mainLock.value, Characteristic.LockCurrentState.SECURED, "the door that arrived seeds the lock");
-});
-
-test("a working gate whose port 2 comes to name an unknown door gives up the side role mid-window, keeps its main door, and seeds the door that arrives", async () => {
-
-  const gate = makeGate({ doors: [ PEDESTRIAN_GATE, VEHICLE_GATE, { name: "Lobby", unique_id: OTHER_DOOR } ], options: ["Enable.Hub.Door.Service=Lock"],
-    record: testHub({ device_type: "UGT", extensions: CAPTURE_PORTS }) });
-  const sideLock = lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE).getCharacteristic(Characteristic.LockCurrentState);
-
-  await gate.mqttSet("sidedoor/lock", "false");
-  await settle();
-
-  restateRecord(gate, { extensions: [ portBinding("port1", MAIN_DOOR, GATE_OPERATOR_RELAY), portBinding("port2", "lost-door", GATE_DOOR_LOCK_RELAY),
-    portBinding("port3", OTHER_DOOR, "output_aux_relay") ] });
-
-  assert.equal(warnCount(gate, "The controller no longer reports a door for the gate's side door; its accessories keep the last state they showed."), 1);
-  assert.equal(sideLock.value, Characteristic.LockCurrentState.UNSECURED);
-
-  gate.clock.advance(RELOCK_DELAY_MS);
-  await settle();
-
-  assert.equal(sideLock.value, Characteristic.LockCurrentState.UNSECURED, "the window left with its door");
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["false"]);
-
-  await gate.mqttSet("lock", "false");
-  await settle();
-
-  assert.equal((gate.commands.at(-1)?.options as { doorId?: string }).doorId, MAIN_DOOR);
-
-  gate.setDoorState({ dps: "close", location_id: SIDE_DOOR, lock: "lock" });
-  restateRecord(gate, { extensions: CAPTURE_PORTS });
-
-  assert.equal(lineCount(gate, "The gate's side door is now Vehicle Gate."), 1);
-  assert.equal(sideLock.value, Characteristic.LockCurrentState.SECURED, "the door that arrived seeds the lock");
-});
-
-test("a gate adopting with no role at all warns once, and the next pass is silent", () => {
-
-  const gate = vacantGate([ "Enable.Hub.Door.Service=Lock", "Disable.Hub.SideDoor" ]);
-  const vehicleGate = "Vehicle Gate (" + SIDE_DOOR + ")";
-
-  // Nothing moved off the empty seed, so only the adoption itself can earn the line, and a gate left with no role would otherwise say nothing until a command refused.
-  assert.deepEqual(guessLines(gate), [LOG_PREFIX + guessWarning({ bindings: [[ "port2", SIDE_DOOR, GATE_DOOR_LOCK_RELAY ]], device: "no door", location: vehicleGate,
-    main: "no door",
-    side: "no door" })]);
-
-  restateRecord(gate, {});
-
-  assert.equal(guessLines(gate).length, 1, "a pass that moved nothing says nothing");
 });
 
 test("a gate the controller reports locked retires the relock our own unlock armed", async () => {
@@ -4474,80 +3418,6 @@ test("a rail-reported lock and re-unlock inside the window leave no stale relock
   assert.deepEqual(lockPayloads(gate), [ "false", "true", "false" ]);
   assert.equal(lineCount(gate, "Gate locked."), 1, "the rail's own report of the closing is the only one anyone read");
   assert.equal(lineCount(gate, "Gate unlocked."), 2, "the window's own opening and the rail's re-unlock, each announced once");
-});
-
-test("a UA Gate reads both of the doors it drives from the door state map in one refresh", () => {
-
-  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
-
-  // Both doors reported unlocked at once, which is the shape a single fold of a report naming both of them leaves in the map.
-  gate.setDoorState({ dps: "open", location_id: MAIN_DOOR, lock: "unlocked" });
-  gate.setDoorState({ dps: "open", location_id: SIDE_DOOR, lock: "unlocked" });
-  gate.hub.refreshDoorState();
-
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
-  assert.equal(lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE).getCharacteristic(Characteristic.LockCurrentState).value,
-    Characteristic.LockCurrentState.UNSECURED);
-  assert.deepEqual(lockPayloads(gate), ["false"]);
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["false"]);
-  assert.equal(lineCount(gate, "Gate unlocked."), 1);
-  assert.equal(lineCount(gate, "Side door unlocked."), 1);
-
-  // The same readings again tell the doors nothing they do not already hold, so the delivery costs a settled gate nothing.
-  gate.hub.refreshDoorState();
-
-  assert.deepEqual(lockPayloads(gate), ["false"]);
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["false"]);
-  assert.equal(lineCount(gate, "Gate unlocked."), 1);
-  assert.equal(lineCount(gate, "Side door unlocked."), 1);
-});
-
-test("a UA Gate's side door reported locked retires the relock its own unlock armed", async () => {
-
-  const gate = makeGate();
-
-  await gate.mqttSet("sidedoor/lock", "false");
-  await settle();
-
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), ["false"]);
-  assert.equal(lineCount(gate, "Side door unlocked."), 1);
-
-  /* The controller's own reading outranks the window we model. A relock still pending when the rail reports the side door locked has nothing left to do, and
-   * left armed it fires against whatever the door has become by the time it expires. The re-unlock below is what tells the retirement from its absence: the
-   * close helper speaks only about a door standing unlocked, so a surviving relock is silent over a door already secured and shows itself only once the
-   * controller has reported the door open again.
-   */
-  deliverDoorState(gate, { dps: "close", location_id: SIDE_DOOR, lock: "locked" });
-
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "false", "true" ]);
-  assert.equal(lineCount(gate, "Side door locked."), 1);
-  assert.deepEqual(lockPayloads(gate), [], "the main door was not named by any of this, so nothing reached its topic");
-
-  deliverDoorState(gate, { dps: "open", location_id: SIDE_DOOR, lock: "unlocked" });
-
-  gate.clock.advance(RELOCK_DELAY_MS);
-
-  // A relock the rail's report failed to retire would fire here and announce a close over the controller's fresher reading, so the payloads and the count below
-  // prove none did.
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), [ "false", "true", "false" ]);
-  assert.equal(lineCount(gate, "Side door locked."), 1, "the rail's own report of the closing is the only one anyone read");
-  assert.equal(lineCount(gate, "Side door unlocked."), 2, "the window's own opening and the rail's re-unlock, each announced once");
-  assert.deepEqual(lockPayloads(gate), [], "and the main door was never named, so nothing reached its topic");
-});
-
-test("a UA Gate whose side door is turned off delivers its main door alone", () => {
-
-  const gate = makeGate({ options: ["Disable.Hub.SideDoor"] });
-
-  // The map is told about both doors. Only the door this gate drives may be read out of it.
-  gate.setDoorState({ dps: "close", location_id: SIDE_DOOR, lock: "unlocked" });
-  gate.setDoorState({ dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
-  gate.hub.refreshDoorState();
-
-  assert.deepEqual(lockPayloads(gate), ["false"]);
-  assert.deepEqual(lockPayloads(gate, "sidedoor/lock"), []);
-  assert.deepEqual(gate.lines.filter(line => line.startsWith(LOG_PREFIX + "Side door")), []);
-  assert.equal(gate.services.some(service => service.subtype === AccessReservedNames.LOCK_DOOR_SIDE), false);
 });
 
 test("a hub inside its removal window refreshes nothing and throws nothing at the delivery", () => {
@@ -4655,7 +3525,7 @@ test("a remote unlock is settled by the identity it names: the hub that performe
 
   gate.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: HUB_ID });
 
-  assert.deepEqual(lockPayloads(gate), ["false"], "and a gate named by its own identity reads it as its main door");
+  assert.deepEqual(lockPayloads(gate), ["false"], "and a gate driving one door, named by its own identity, reads it as that door");
   assert.equal(lineCount(gate, "Gate unlocked."), 1);
 });
 
@@ -5588,45 +4458,6 @@ test("the door service choice resolves end to end: an explicit service, the auto
   assert.ok(!carries(hub, Service.GarageDoorOpener));
 });
 
-/* A UA Gate on its default opener presentation carries its side door's lock beside the opener, and every device update re-gates the gate's services. The pass
- * removes the presentation that is not selected, which is a lock with no subtype, so the side door's lock, which has one, has to come through it untouched: a pass
- * that removed it would re-create it, handing HomeKit a new service on every update.
- */
-test("a UA Gate presenting its door as an opener keeps its side door lock through a device update rather than removing and re-creating it", () => {
-
-  const gate = makeGate({ keepAdoptionLines: true });
-  const sideLock = lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE);
-
-  assert.deepEqual(featureLines(gate), [], "adoption creates the side door lock, and the default that does so says nothing");
-
-  restateRecord(gate, {});
-
-  assert.equal(lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE), sideLock, "the device update finds the side door lock adoption created");
-  assert.equal(gate.services.filter(service => service.UUID === Service.LockMechanism.UUID).length, 1, "and it stays the only lock the accessory carries");
-});
-
-/* HAP refuses a service with no subtype beside any other service of its type. A UA Gate switched from the opener to the lock presentation arrives carrying the
- * opener it is leaving and its side door's lock, with no main door lock yet. The acquisition makes room for the main door's lock, and the side door's lock comes
- * through as the same service rather than a re-created one.
- */
-test("a UA Gate switched to the lock presentation beside the side door lock it carries creates its main door lock rather than being refused", () => {
-
-  const sideDoorLock = carried(Service.LockMechanism, AccessReservedNames.LOCK_DOOR_SIDE);
-  const existing = [ sideDoorLock, new Service.GarageDoorOpener("Test Hub") ];
-  let gate: HubHarness | undefined;
-
-  assert.doesNotThrow(() => {
-
-    gate = makeGate({ existing, options: ["Enable.Hub.Door.Service=Lock"] });
-  }, "the gate stands up as a lock beside its side door lock");
-
-  assert.ok(gate);
-  assert.equal(gate.services.filter(service => service.UUID === Service.GarageDoorOpener.UUID).length, 0, "the opener it is leaving is removed");
-  assert.equal(gate.services.filter(service => service.UUID === Service.LockMechanism.UUID).length, 2, "and it carries exactly two locks");
-  assert.equal(lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE), sideDoorLock, "one of them the side door's, the same service it arrived with");
-  assert.ok(lockService(gate).isPrimaryService, "and the other the main door's, with no subtype, as the primary service");
-});
-
 /* An earlier run marked the doorbell primary, and Homebridge's accessory cache keeps each service's marking. HAP restores the services without recording any of
  * them as the accessory's primary, so a door marked primary at adoption demotes nothing on its own, and the cache would carry more than one primary service. The row
  * reaches that state the way Homebridge does, through a serialize and deserialize round trip, because an accessory built here records its primary as HAP adds it.
@@ -5659,47 +4490,6 @@ test("a hub restored from the cache with its doorbell marked primary leaves its 
   assert.deepEqual(fresh.services.filter(service => service.isPrimaryService), [lockService(fresh)], "a fresh hub's door is its one primary service too");
 });
 
-/* An accessory restored from the cache can carry the side door's lock ahead of the main door's. A lookup by type alone answers whichever lock comes first, so the
- * main door's reading reaches the main door's lock only through the exact lookup.
- */
-test("a UA Gate presented as a lock writes its main door's state to the main door's lock even where the side door's lock comes first", () => {
-
-  /* HAP's own add refuses a service with no subtype beside one of its type, so the order this arm is about is laid out the way the cache reaches it. Homebridge
-   * restores a cached accessory through HAP's deserialize, whose sideload sets the accessory's services array to the saved list as it stands, with no add to
-   * refuse it. The locks are added here in the order HAP admits, the main door's first, and then swapped inside that same array.
-   */
-  const accessory = makeTestAccessory("Test Hub", HUB_ID);
-  const cachedMain = accessory.addService(new Service.LockMechanism("Test Hub"));
-  const cachedSide = accessory.addService(carried(Service.LockMechanism, AccessReservedNames.LOCK_DOOR_SIDE));
-  const mainAt = accessory.services.indexOf(cachedMain);
-  const sideAt = accessory.services.indexOf(cachedSide);
-
-  accessory.services[mainAt] = cachedSide;
-  accessory.services[sideAt] = cachedMain;
-
-  const gate = makeGate({ accessory, options: ["Enable.Hub.Door.Service=Lock"] });
-  const mainLock = lockService(gate);
-  const sideLock = lockService(gate, AccessReservedNames.LOCK_DOOR_SIDE);
-
-  assert.ok(gate.services.indexOf(sideLock) < gate.services.indexOf(mainLock), "the side door's lock comes first on the accessory");
-
-  /* The writes are read rather than the values they leave behind, because a lock nothing has written reads unsecured by HAP's own default, which is the reading
-   * the delivery below carries.
-   */
-  const lockStates = (writes: { characteristic: string; value: unknown }[]): unknown[] => {
-
-    return writes.filter(write => write.characteristic === Characteristic.LockCurrentState.UUID).map(write => write.value);
-  };
-
-  gate.accessory.clearObservations();
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
-
-  assert.deepEqual(lockStates(writesOn(gate.accessory, mainLock)), [Characteristic.LockCurrentState.UNSECURED],
-    "the main door's unlock is written to the main door's lock");
-  assert.deepEqual(lockStates(writesOn(gate.accessory, sideLock)), [], "and nothing is written to the side door's");
-  assert.equal(sideLock.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED, "which still reads secured");
-});
-
 /* The presentation line announces a creation and each trigger's line the setting behind it, so a gate says each of them once at adoption, and a device update says
  * none of them again. Each presentation is stood up, because the presentation line names the one the door took.
  */
@@ -5707,10 +4497,8 @@ test("a UA Gate announces its door presentation and its lock triggers once at ad
 
   for(const { noun, presentation } of [ { noun: "garage door opener", presentation: "GarageDoorOpener" }, { noun: "lock", presentation: "Lock" } ]) {
 
-    const gate = makeGate({ keepAdoptionLines: true,
-      options: [ "Enable.Hub.Door.Service=" + presentation, "Enable.Hub.Lock.Trigger", "Enable.Hub.SideDoor.Lock.Trigger" ] });
-    const announcements = [ LOG_PREFIX + "Presenting the door in HomeKit as a " + noun + ".", "Lock automation triggers enabled.",
-      "Side door lock automation triggers enabled." ];
+    const gate = makeGate({ keepAdoptionLines: true, options: [ "Enable.Hub.Door.Service=" + presentation, "Enable.Hub.Lock.Trigger" ] });
+    const announcements = [ LOG_PREFIX + "Presenting the door in HomeKit as a " + noun + ".", "Lock automation triggers enabled." ];
     const said = (sentence: string): number => gate.lines.filter(line => line === sentence).length;
 
     for(const sentence of announcements) {
@@ -5732,9 +4520,7 @@ const FEATURE_LINES = [
 
   { defaultOn: true, kindLabel: "Doorbells", label: "Doorbell", option: "Hub.Doorbell", stand: makeHub },
   { defaultOn: false, kindLabel: "Doorbell automation triggers", label: "Doorbell automation trigger", option: "Hub.Doorbell.Trigger", stand: makeHub },
-  { defaultOn: false, kindLabel: "Lock automation triggers", label: "Lock automation trigger", option: "Hub.Lock.Trigger", stand: makeHub },
-  { defaultOn: true, kindLabel: "Side door locks", label: "Side door lock", option: "Hub.SideDoor", stand: makeGate },
-  { defaultOn: false, kindLabel: "Side door lock automation triggers", label: "Side door lock automation trigger", option: "Hub.SideDoor.Lock.Trigger", stand: makeGate }
+  { defaultOn: false, kindLabel: "Lock automation triggers", label: "Lock automation trigger", option: "Hub.Lock.Trigger", stand: makeHub }
 ];
 
 test("a plain feature option's line is said once at the level that set it, a default says nothing, and a later pass repeats nothing", () => {
@@ -5768,7 +4554,7 @@ test("a plain feature option's line is said once at the level that set it, a def
 
 test("hardware without a part says nothing of its option, and a capability arriving mid-run says its line once", () => {
 
-  const turned = [ "Disable.Hub.Doorbell", "Enable.Hub.Doorbell.Trigger", "Enable.Hub.Lock.Trigger", "Disable.Hub.SideDoor", "Enable.Hub.SideDoor.Lock.Trigger" ];
+  const turned = [ "Disable.Hub.Doorbell", "Enable.Hub.Doorbell.Trigger", "Enable.Hub.Lock.Trigger" ];
   const reader = makeHub({ keepAdoptionLines: true, options: turned, record: testHub({ capabilities: ["is_reader"] }) });
 
   assert.deepEqual(featureLines(reader), [], "a reader with no doorbell says nothing of any of them, each one turned from its default");
@@ -6029,7 +4815,7 @@ test("a hub withholds a terminal input's sensor where its wiring evidence is abs
     assert.ok(!hasContactSensor(half, subtype), "a UA Hub reporting one terminal of a pair carries no " + subtype);
   }
 
-  /* A UA Gate reports its gate position and its side door position, and an Enterprise hub reports one request to exit per port. Neither reports a terminal input
+  /* A UA Gate reports its gate's position and its door's, and an Enterprise hub reports one request to exit per port. Neither reports a terminal input
    * this loop drives: the gate's rows belong to other families altogether, and the Enterprise hub names so many ports that no single family answers for it.
    */
   const gate = makeGate({ record: familyRecord("UGT") });
@@ -6097,12 +4883,12 @@ test("an unconfigured hub selects every sensor and every logged category, whatev
 
   assert.deepEqual([...harness.hub.hints.logEvents], logEventChoices().map(choice => choice.value), "and announces every category the table carries");
 
-  /* The same for a hub whose display model no member of either table names. The narrowing to a model is the settings page's job alone - the hub reads its
-   * selection against the WHOLE table - so an Enterprise hub's port keeps everything its wiring supports rather than resolving to nothing at all.
+  /* The same for a hub whose hardware model no member of either table names. The narrowing to a model is the settings page's job alone - the hub reads its
+   * selection against the WHOLE table - so an Enterprise hub's door keeps everything its wiring supports rather than resolving to nothing at all.
    */
   const unnamed = everySensorHub({ record: testHub({ configs: wiredRows("on"), device_type: "UAH-Ent" }) });
 
-  assert.deepEqual(hubSensorChoices({ capabilities: ["is_hub"], display_model: officialDeviceModel("UAH-Ent") }), [],
+  assert.deepEqual(hubSensorChoices({ capabilities: ["is_hub"], device_type: "UAH-Ent" }), [],
     "the settings page offers this model no member at all, which is the reading the hub must not take");
 
   for(const subtype of EVERY_SENSOR) {
@@ -6185,7 +4971,7 @@ test("a hub whose sensor selection is emptied says so once at adoption and says 
   const reader = makeHub({ keepAdoptionLines: true, options: ["Enable.Hub.Sensors="],
     record: testHub({ capabilities: [ "is_hub", "is_reader", "pin_code" ], device_type: "UA-G2-PRO" }) });
 
-  assert.deepEqual(hubSensorChoices({ capabilities: reader.hub.uda.capabilities, display_model: officialDeviceModel(reader.hub.uda.device_type) }), [],
+  assert.deepEqual(hubSensorChoices({ capabilities: reader.hub.uda.capabilities, device_type: reader.hub.uda.device_type }), [],
     "the fixture is a model the list offers nothing for, which is what makes the silence below mean something rather than agree by accident");
   assert.equal(lineCount(reader, "No sensors enabled."), 0, "and a device with no sensor to offer says nothing about a selection it could not have filled");
 });
@@ -6303,14 +5089,14 @@ test("every position and terminal sensor is the subject of its own sentence, nam
 
   deliverDoorState(hub, { dps: "open", location_id: MAIN_DOOR, lock: "lock" });
 
-  assert.equal(lineCount(hub, "Door position sensor is open."), 1, "the main door's position sensor opens its line and the reading completes it");
+  assert.equal(lineCount(hub, "Door position sensor is open."), 1, "the door's position sensor opens its line and the reading completes it");
 
-  // The side door's label is spelled in a constant of its own, so a line composing the main door's spelling with a prefix would read wrong here and nowhere else.
-  const gate = securedGate({ doorStates: new Map([[ SIDE_DOOR, { dps: "open", location_id: SIDE_DOOR, lock: "lock" } ]]) });
+  // Each door of a UA Gate is a door like any other, so the pedestrian door's sensor names itself as every door's does.
+  const door = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "lock" } ]]) });
 
-  deliverDoorState(gate, { dps: "close", location_id: SIDE_DOOR, lock: "lock" });
+  deliverDoorState(door, { dps: "close", location_id: MAIN_DOOR, lock: "lock" });
 
-  assert.equal(lineCount(gate, "Side door position sensor is closed."), 1, "and the side door names itself in full");
+  assert.equal(lineCount(door, "Door position sensor is closed."), 1, "and so does a gate's pedestrian door");
 
   const wired = makeHub({ record: testHub({ configs: [ ...REL_PAIR_LIVE, ...inputRows({ "input_state_rel": "on" }) ] }) });
 
@@ -6389,52 +5175,7 @@ test("a terminal input whose wiring goes and comes back while its reading stays 
   assert.deepEqual(topicPayloads(harness, "rel"), [ "unknown", "false" ]);
 });
 
-/* A UA Gate carrying whatever side door terminal rows an arm names, over a topology of one door. The one-door topology is what keeps the construction seed off the
- * side door: with no side door resolved there is nothing in the door-state map to seed from, so the sensor and the topic answer the terminal read itself, while the
- * user's option leaves the sensor and the topic standing either way.
- *
- * @param rows - The configuration rows the record carries.
- *
- * @returns The gate.
- */
-function sideDoorGate(rows: AccessDeviceEntryConfig[]): HubHarness {
-
-  return makeGate({ doors: [{ name: "Main Gate", unique_id: MAIN_DOOR }], record: testHub({ configs: rows, device_type: "UGT" }) });
-}
-
-test("a UA Gate reads its side door position from the library's terminal read, and its topic answers unknown where nothing is wired", async () => {
-
-  const opened = sideDoorGate([ ...wiringRows({ "wiring_state_door-dps-neg": "on", "wiring_state_door-dps-pos": "on" }),
-    ...inputRows({ "input_door_dps": "off" }) ]);
-
-  assert.equal(contactSensor(opened, AccessReservedNames.CONTACT_DPS_SIDE).getCharacteristic(Characteristic.ContactSensorState).value,
-    Characteristic.ContactSensorState.CONTACT_NOT_DETECTED, "a terminal in service whose row reads off is an open contact");
-  assert.equal(await opened.mqttGet("sidedoor/dps"), "true", "and the topic carries that reading");
-
-  // A gate reporting nothing about the terminal reads closed, and its topic says the reading is not established rather than answering the default as a reading.
-  const silent = sideDoorGate([]);
-
-  assert.equal(contactSensor(silent, AccessReservedNames.CONTACT_DPS_SIDE).getCharacteristic(Characteristic.ContactSensorState).value,
-    Characteristic.ContactSensorState.CONTACT_DETECTED, "a terminal nothing is wired to renders closed");
-  assert.equal(await silent.mqttGet("sidedoor/dps"), "unknown", "and answers unknown on its topic");
-
-  // The same pair behind a row reading on is the other direction of the same read.
-  const closed = sideDoorGate([ ...wiringRows({ "wiring_state_door-dps-neg": "on", "wiring_state_door-dps-pos": "on" }),
-    ...inputRows({ "input_door_dps": "on" }) ]);
-
-  assert.equal(await closed.mqttGet("sidedoor/dps"), "false", "a terminal in service whose row reads on is a closed contact");
-
-  /* One half of the pair is no pair, and a gate has no duty selector to fall back on, so the row beside it is a reading nothing qualified. This is the REL, REN,
-   * and REX loop's half-wired fixture on the one path that does not go through it.
-   */
-  const halfWired = sideDoorGate([ ...wiringRows({ "wiring_state_door-dps-neg": "on" }), ...inputRows({ "input_door_dps": "off" }) ]);
-
-  assert.equal(contactSensor(halfWired, AccessReservedNames.CONTACT_DPS_SIDE).getCharacteristic(Characteristic.ContactSensorState).value,
-    Characteristic.ContactSensorState.CONTACT_DETECTED, "a half-wired terminal renders closed whatever its row says");
-  assert.equal(await halfWired.mqttGet("sidedoor/dps"), "unknown", "and answers unknown for the same reason");
-});
-
-test("the door's position and a UA Gate's side door position say unknown while their evidence is gone, and their reading again once it returns", () => {
+test("the door's position says unknown while its evidence is gone, and its reading again once it returns", () => {
 
   /* The door reads closed, and a door-state entry saying nothing is wired renders closed as well, so the evidence going and coming back moves no reading: the
    * door-state delivery is what has to state the topic, since the position evidence arrives on that rail.
@@ -6449,18 +5190,6 @@ test("the door's position and a UA Gate's side door position say unknown while t
   deliverDoorState(hub, { dps: "close", location_id: MAIN_DOOR, lock: "lock" });
 
   assert.deepEqual(topicPayloads(hub, "dps"), [ "unknown", "false" ], "and states the closed reading again once the position is reported");
-
-  // The side door's evidence is its terminal's wiring, which arrives on the device update rather than the door-state delivery, on a reading that stays closed.
-  const sidePair = wiringRows({ "wiring_state_door-dps-neg": "on", "wiring_state_door-dps-pos": "on" });
-  const gate = sideDoorGate([ ...sidePair, ...inputRows({ "input_door_dps": "on" }) ]);
-
-  refreshRecord(gate, inputRows({ "input_door_dps": "on" }));
-
-  assert.deepEqual(topicPayloads(gate, "sidedoor/dps"), ["unknown"], "the side door's topic says unknown once its terminal stops reporting wired");
-
-  refreshRecord(gate, [ ...sidePair, ...inputRows({ "input_door_dps": "on" }) ]);
-
-  assert.deepEqual(topicPayloads(gate, "sidedoor/dps"), [ "unknown", "false" ], "and the closed reading again once it reports wired");
 });
 
 test("a hub's wiring table and the option catalog's model lists agree about which family drives which terminal input", () => {
@@ -6469,18 +5198,18 @@ test("a hub's wiring table and the option catalog's model lists agree about whic
   const inputs = [ { name: "REL", subtype: AccessReservedNames.CONTACT_REL }, { name: "REN", subtype: AccessReservedNames.CONTACT_REN },
     { name: "REX", subtype: AccessReservedNames.CONTACT_REX } ];
 
-  /* The sensor table and the wiring table state model support in different vocabularies - the sensor table names display models and the wiring table names device
-   * types - so the plugin's own resolver is what puts them on one footing. Reading the table the settings page narrows its list with is what makes this an
+  /* The sensor table and the wiring table state model support in different vocabularies - the sensor table names hardware models and the wiring table names
+   * device types - so the plugin's own resolver is what puts them on one footing. Reading the table the settings page narrows its list with is what makes this an
    * agreement rather than a copy.
    *
-   * The Enterprise hub is left out: its display model names no member of the sensor table, so the page offers it nothing and there is no statement to agree with.
+   * The Enterprise hub is left out: its hardware model names no member of the sensor table, so the page offers it nothing and there is no statement to agree with.
    * What it carries at runtime is the arm "an unconfigured hub selects every sensor and every logged category, whatever model the tables name it as", which reads
-   * an Enterprise port's wiring alone.
+   * an Enterprise door's wiring alone.
    */
   for(const deviceType of families) {
 
     const harness = makeHub({ record: familyRecord(deviceType) });
-    const offered = hubSensorChoices({ capabilities: ["is_hub"], display_model: officialDeviceModel(deviceType) }).map(choice => choice.value);
+    const offered = hubSensorChoices({ capabilities: ["is_hub"], device_type: deviceType }).map(choice => choice.value);
 
     for(const { name, subtype } of inputs) {
 
@@ -6683,9 +5412,8 @@ test("a sensor the accessory arrived carrying is dressed at adoption from what t
  */
 test("no contact sensor carries Status Active on any subtype, whether created fresh or carried from the cache with a stale value", () => {
 
-  const positions = [ AccessReservedNames.CONTACT_DPS, AccessReservedNames.CONTACT_DPS_SIDE ];
-  const gateFor = (existing: Service[] = []): HubHarness => makeGate({ bridged: true, doors: [{ name: "Main Gate", unique_id: MAIN_DOOR }], existing,
-    record: testHub({ configs: [], device_type: "UGT" }) });
+  const positions = [AccessReservedNames.CONTACT_DPS];
+  const gateFor = (existing: Service[] = []): HubHarness => makeGate({ bridged: true, existing });
   const fresh: [ HubHarness, string[] ][] = [ [ gateFor(), positions ], [ makeHub({ record: wiredHub("on") }), TERMINAL_SUBTYPES ] ];
 
   for(const [ harness, subtypes ] of fresh) {
@@ -6835,45 +5563,6 @@ test("a sensor the accessory arrived carrying loses its tamper characteristic at
   assert.equal(lineCount(harness, TAMPER_UNREPORTED), 0, "and nothing is said about it");
 });
 
-test("the side door position sensor announces its creation at adoption and its retirement when the option turns it off", () => {
-
-  const created = makeGate({ keepAdoptionLines: true });
-
-  assert.equal(lineCount(created, "Enabling the side door position sensor."), 1, "a gate discovering its side door says so once as it creates the sensor");
-  assert.ok(hasContactSensor(created, AccessReservedNames.CONTACT_DPS_SIDE), "and the sensor it announced is the one it carries");
-  assert.deepEqual(created.lines.filter(line => line.includes("The gate's")), [], "a construction pass that guessed its doors says nothing about door identities");
-
-  const retired = makeGate({ existing: [carried(Service.ContactSensor, AccessReservedNames.CONTACT_DPS_SIDE)], keepAdoptionLines: true,
-    options: [listLess("Hub.Sensors", hubSensorChoices(), "SideDoorDPS")] });
-
-  assert.equal(lineCount(retired, "Disabling the side door position sensor."), 1, "a sensor the user turned off is said to be going once as it goes");
-  assert.ok(!hasContactSensor(retired, AccessReservedNames.CONTACT_DPS_SIDE), "and the accessory does not carry it");
-
-  const plain = makeGate();
-
-  assert.equal(lineCount(plain, "Enabling the side door position sensor."), 0,
-    "a harness that clears construction's lines keeps none of them, which is what tells the option apart from a clear that stopped running");
-});
-
-test("the side door position sensor retires on the next update once the user turns its selection off under a running gate", () => {
-
-  const harness = makeGate();
-
-  assert.ok(hasContactSensor(harness, AccessReservedNames.CONTACT_DPS_SIDE), "the gate carries the sensor before its selection moves");
-
-  // The selection is read at every configure pass, so the next update is what carries the user's choice into HomeKit.
-  harness.reconfigure([listLess("Hub.Sensors", hubSensorChoices(), "SideDoorDPS")]);
-  restateRecord(harness, {});
-
-  assert.ok(!hasContactSensor(harness, AccessReservedNames.CONTACT_DPS_SIDE), "the selection turned off retires the sensor on the next update");
-  assert.equal(lineCount(harness, "Disabling the side door position sensor."), 1, "and the retirement is announced exactly once");
-
-  // A later update finds no sensor left to retire.
-  restateRecord(harness, {});
-
-  assert.equal(lineCount(harness, "Disabling the side door position sensor."), 1, "and an update after it has nothing left to announce");
-});
-
 test("a hub constructed while the tampering alert is off reads normal, and the alert returning is published and not announced", () => {
 
   const harness = makeHub({ record: tamperUltra({ "tamper_event": "true", "tampering": "false" }) });
@@ -7008,6 +5697,98 @@ test("a hub ends a doorbell ring on the cancel that names it, and on no other", 
 
   assert.deepEqual(topicPayloads(harness, "doorbell"), [ "true", "false" ], "a second cancel publishes nothing further");
   assert.equal(lineCount(harness, "Doorbell ring cancelled."), 1, "and says nothing further");
+});
+
+// A second door of the hub, and the doorbell reader placed at it, hanging off the same hub as the reader at the main door.
+const SECOND_DOOR = "3c9e1f42-8b7d-4a05-9e6c-1d2f8a7b4c30";
+const SECOND_READER_ID = "f4e5d6c7b8a9";
+const SECOND_READER_RECORD = testHub({ capabilities: [ "is_reader", "remote_view" ], connected_uah_id: HUB_ID, device_type: "UA-G2-PRO", location_id: SECOND_DOOR,
+  unique_id: SECOND_READER_ID });
+
+/* Both doors of an Enterprise hub driving two, each its own accessory over its port's record, with both doorbell readers in the client's roster. Each door's handle
+ * names the hub's hardware, which the two doors share and which every ring, doorbell outcome and reader on the hub carries, so what tells the doors apart is the door
+ * each delivery or reader names.
+ *
+ * @param options - What this arm varies, applied to both doors.
+ *
+ * @returns The door port 1 drives, at the main door, and the door port 2 drives.
+ */
+function makeHubDoors(options: HubOptions = {}): { first: HubHarness; second: HubHarness } {
+
+  const door = (port: string, doorId: string): HubHarness => makeHub({ devices: [ READER_RECORD, SECOND_READER_RECORD ], doorId, hubId: HUB_ID,
+    record: testHub({ device_type: "UAH-Ent", extensions: [portBinding(port, doorId)], location_id: doorId, source_id: port, unique_id: "ext-" + port }), ...options });
+
+  return { first: door("port1", MAIN_DOOR), second: door("port2", SECOND_DOOR) };
+}
+
+test("each door of a hub driving several answers only the ring for its own door: the door the ring names, or else the door its reader is placed at", () => {
+
+  // Which of the two doors a ring reaches, each pair stood up fresh so one case's ring cannot stand in for another's.
+  const reached = (fields: Record<string, unknown>): boolean[] => {
+
+    const { first, second } = makeHubDoors();
+
+    return [ first, second ].map(harness => {
+
+      harness.emit("access.remote_view", { data: { channel: "ring", connected_uah_id: HUB_ID, device_id: READER_ID, door_guard_ids: [], request_id: "ring-1",
+        ...fields }, event: "access.remote_view" });
+
+      return (topicPayloads(harness, "doorbell").length > 0) && (lineCount(harness, "Doorbell ring detected.") === 1);
+    });
+  };
+
+  assert.deepEqual(reached({ door_id: SECOND_DOOR }), [ false, true ], "a ring naming a door reaches that door alone, even from a reader placed at its sibling");
+  assert.deepEqual(reached({ device_id: SECOND_READER_ID }), [ false, true ], "a ring naming no door reaches the door its reader is placed at");
+  assert.deepEqual(reached({}), [ true, false ], "whichever door that reader is placed at");
+
+  // Both doors carry the hub's hardware, so a ring that says nothing about which door it is for belongs to neither rather than to both.
+  assert.deepEqual(reached({ device_id: "an-unplaced-reader" }), [ false, false ], "a ring from a reader the controller places nowhere reaches neither door");
+  assert.deepEqual(reached({ connected_uah_id: "another-hub", door_id: MAIN_DOOR }), [ false, false ], "and a ring on another hub reaches neither, whatever it names");
+});
+
+test("each door of a hub driving several logs only the doorbell call that ended at its own door", () => {
+
+  const { first, second } = makeHubDoors();
+
+  for(const harness of [ first, second ]) {
+
+    harness.deliver(ACCESS_WEBHOOK_EVENTS.doorbellCompleted, doorbellDelivery({ door: SECOND_DOOR }));
+  }
+
+  // The ringing reader names the hub both doors share, so the door the call was at is what settles which of them it ended on.
+  assert.equal(lineCount(first, "Doorbell call ended: the call timed out."), 0, "a call that ended at the sibling door says nothing here");
+  assert.equal(lineCount(second, "Doorbell call ended: the call timed out."), 1, "and is logged once on the door it ended at");
+
+  for(const harness of [ first, second ]) {
+
+    harness.deliver(ACCESS_WEBHOOK_EVENTS.doorbellCompleted, doorbellDelivery({ door: SECOND_DOOR, hub: "another-hub" }));
+  }
+
+  assert.deepEqual([ first.lines.length, second.lines.length ], [ 0, 1 ], "a call that ended on another hub says nothing on either door, whatever door it names");
+});
+
+test("each door of a hub driving several rings the doorbell reader placed at its own door, and a door with none placed at it rings no sibling's", async () => {
+
+  const ring = async (harness: HubHarness): Promise<void> => {
+
+    await triggerSet(switchService(harness, AccessReservedNames.SWITCH_DOORBELL_TRIGGER).getCharacteristic(Characteristic.On), true);
+  };
+
+  const { first, second } = makeHubDoors({ official: true, options: ["Enable.Hub.Doorbell.Trigger"] });
+
+  await ring(first);
+  await ring(second);
+
+  // Both readers hang off the hub both doors share, so the reader's placement is what addresses each door's ring to its own.
+  assert.deepEqual(first.rings, [{ cancel: false, readerId: READER_ID }], "the first door rings the reader placed at it");
+  assert.deepEqual(second.rings, [{ cancel: false, readerId: SECOND_READER_ID }], "and the second door rings its own");
+
+  const unplaced = makeHubDoors({ devices: [READER_RECORD], official: true, options: ["Enable.Hub.Doorbell.Trigger"] }).second;
+
+  await ring(unplaced);
+
+  assert.deepEqual(unplaced.rings, [], "a door with no reader placed at it rings none, though its sibling has one");
+  assert.deepEqual(unplaced.errors, [LOG_PREFIX + "Unable to ring the doorbell: no doorbell-capable reader is connected to this hub."]);
 });
 
 test("the doorbell trigger switch rings and cancels through the official API and settles back onto the ring the controller reports", async () => {
@@ -7303,17 +6084,17 @@ function restoredPart<T extends Service>(serviceType: new (displayName?: string,
 test("a custom name renames each part an accessory is restored with at adoption, to the custom name followed by the part's suffix", () => {
 
   // The parts come back from the cache under the name an earlier run gave them, so each is kept rather than created, and only the rule can move it off that name.
-  const sensor = restoredPart(Service.ContactSensor, AccessReservedNames.CONTACT_DPS_SIDE, "Old Gate Side Door Position Sensor");
-  const sideLock = restoredPart(Service.LockMechanism, AccessReservedNames.LOCK_DOOR_SIDE, "Old Gate Side Door");
+  const sensor = restoredPart(Service.ContactSensor, AccessReservedNames.CONTACT_DPS, "Old Gate Door Position Sensor");
   const trigger = restoredPart(Service.Switch, AccessReservedNames.SWITCH_LOCK_TRIGGER, "Old Gate Lock Trigger");
-  const gate = makeGate({ existing: [ sensor, sideLock, trigger ], options: [ CUSTOM_NAME_ENTRY, "Enable.Hub.Lock.Trigger" ] });
 
-  assert.ok([ sensor, sideLock, trigger ].every(part => gate.services.includes(part)), "the gate kept every part it was restored with");
-  assert.deepEqual(namesOf(sensor), { configured: "Porch Side Door Position Sensor", displayName: "Porch Side Door Position Sensor",
-    name: "Porch Side Door Position Sensor" }, "the side door position sensor took the custom name followed by its suffix");
+  // The custom name is addressed to the gate door's own identity, which carries its port.
+  const gate = makeGate({ existing: [ sensor, trigger ], options: [ "Enable.Device.Name." + HUB_SERIAL + "-PORT1=" + CUSTOM_NAME, "Enable.Hub.Lock.Trigger" ] });
+
+  assert.ok([ sensor, trigger ].every(part => gate.services.includes(part)), "the gate kept every part it was restored with");
+  assert.deepEqual(namesOf(sensor), { configured: "Porch Door Position Sensor", displayName: "Porch Door Position Sensor", name: "Porch Door Position Sensor" },
+    "the position sensor took the custom name followed by its suffix");
   assert.deepEqual(namesOf(trigger), { configured: "Porch Lock Trigger", displayName: "Porch Lock Trigger", name: "Porch Lock Trigger" }, "and so did the lock trigger");
-  assert.deepEqual(namesOf(sideLock), { configured: "Porch Side Door", displayName: "Porch Side Door", name: "Porch Side Door" }, "and so did the side door lock");
-  assert.equal(openerService(gate).getCharacteristic(Characteristic.Name).value, CUSTOM_NAME, "while the main door's opener, declaring no suffix, is the custom name");
+  assert.equal(openerService(gate).getCharacteristic(Characteristic.Name).value, CUSTOM_NAME, "while the door's opener, declaring no suffix, is the custom name");
 });
 
 test("under a custom name a rename in the Home app of the accessory's tile or of a part named from it is put back at once, each with one line at info", async () => {
@@ -7428,21 +6209,6 @@ test("the lock an accessory is restored with is renamed and watched under a cust
   assert.equal(ownedLock.getCharacteristic(Characteristic.Name).value, CUSTOM_NAME, "with one it takes the custom name");
   assert.equal(ownedLock.getCharacteristic(Characteristic.ConfiguredName).value, CUSTOM_NAME, "on its configured name as well");
   assert.equal(changeListeners(ownedLock), changeListeners(plainLock) + 1, "and it carries one change listener beyond the unwatched lock's, the watch");
-});
-
-test("a gate switched from opener to lock keeps its side door lock's watch, because the main door's lock joins the accessory before the side door lock is " +
-  "held", async () => {
-
-  const sideLock = restoredPart(Service.LockMechanism, AccessReservedNames.LOCK_DOOR_SIDE, "Old Gate Side Door");
-  const gate = makeGate({ existing: [sideLock], options: [ CUSTOM_NAME_ENTRY, "Enable.Hub.Door.Service=Lock" ] });
-
-  assert.ok(gate.services.includes(sideLock), "the gate kept the side door lock it was restored with");
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.Name).value, CUSTOM_NAME, "and added the main door's lock beside it");
-
-  await renameInHomeApp(sideLock, "Den Side");
-
-  assert.equal(sideLock.getCharacteristic(Characteristic.ConfiguredName).value, "Porch Side Door", "the owned name is back on the side door lock");
-  assert.equal(restoreCount(gate), 1, "and the restore was logged once");
 });
 
 test("a controller rename under SyncName renames every held part on the yield that renames the accessory, and a yield leaving the accessory's names as they " +
@@ -7619,19 +6385,6 @@ test("a device update that creates one access method switch and retires another 
   assert.ok(hasSwitch(harness, AccessReservedNames.SWITCH_ACCESSMETHOD_NFC), "the capability arriving creates its switch");
   assert.ok(!hasSwitch(harness, AccessReservedNames.SWITCH_ACCESSMETHOD_QR), "and the one going retires its own");
   assert.deepEqual(windowSaves(harness), [[harness.accessory.UUID]], "the creation and the retirement reach the cache in the one save their window gathers");
-});
-
-test("a device update that retires the side door position sensor saves the gate's accessory once", () => {
-
-  const harness = makeGate({ bridged: true });
-
-  assert.deepEqual(windowSaves(harness), [[harness.accessory.UUID]], "adoption saves the accessory once");
-
-  harness.reconfigure([listLess("Hub.Sensors", hubSensorChoices(), "SideDoorDPS")]);
-  restateRecord(harness, {});
-
-  assert.ok(!hasContactSensor(harness, AccessReservedNames.CONTACT_DPS_SIDE), "the selection turned off retires the sensor on the next update");
-  assert.deepEqual(windowSaves(harness), [[harness.accessory.UUID]], "and the retirement saves the accessory once");
 });
 
 test("a doorbell capability arriving mid-run saves the doorbell and its trigger in one save, and its withdrawal saves their retirement in another", () => {
