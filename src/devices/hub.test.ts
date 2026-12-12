@@ -4820,12 +4820,119 @@ test("the lock delay's startup line is said for a hub's door presented as a lock
   }
 });
 
+// The Keep Locked setting turned on, and a door's state as Access reports it while the door is held under the keep locked rule, with the lock the hold keeps.
+const KEEP_LOCKED = "Enable.Hub.Lock.KeepLocked";
+const HELD = { dps: "close", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { state: "locked", type: "keep_lock", until: 3680199856 } };
+
+test("the Keep Locked switch holds its door under the keep locked rule, returns it to its schedule, and puts itself back onto Access on a refusal", async () => {
+
+  const harness = makeHub({ options: [KEEP_LOCKED] });
+  const keep = switchService(harness, AccessReservedNames.SWITCH_KEEP_LOCKED);
+
+  assert.equal(keep.displayName, "Test Hub Keep Locked", "the switch is named for the door with its own suffix");
+
+  await triggerSet(keep.getCharacteristic(Characteristic.On), true);
+  await triggerSet(keep.getCharacteristic(Characteristic.On), false);
+
+  // Each direction is a lock rule on the door's own handle, which addresses its door.
+  assert.deepEqual(harness.commands, [ { options: undefined, rule: { type: "keep_lock" }, verb: "setLockRule" },
+    { options: undefined, rule: { type: "reset" }, verb: "setLockRule" } ]);
+  assert.deepEqual(harness.errors, []);
+
+  // A refused hold says so and puts the switch back onto the rule Access reports, which is none.
+  const refused = makeHub({ options: [KEEP_LOCKED], reject: ["setLockRule"] });
+  const refusedKeep = switchService(refused, AccessReservedNames.SWITCH_KEEP_LOCKED);
+
+  await triggerSet(refusedKeep.getCharacteristic(Characteristic.On), true);
+  refused.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(refused.errors, [LOG_PREFIX + "Unable to lock and hold the door: The controller refused this command."]);
+  assert.equal(refusedKeep.getCharacteristic(Characteristic.On).value, false);
+
+  // And a refused release of a door Access holds puts it back on.
+  const held = makeHub({ doorState: HELD, options: [KEEP_LOCKED], reject: ["setLockRule"] });
+  const heldKeep = switchService(held, AccessReservedNames.SWITCH_KEEP_LOCKED);
+
+  await triggerSet(heldKeep.getCharacteristic(Characteristic.On), false);
+  held.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(held.errors, [LOG_PREFIX + "Unable to release the hold on the door: The controller refused this command."]);
+  assert.equal(heldKeep.getCharacteristic(Characteristic.On).value, true);
+});
+
+test("the Keep Locked switch reads the rule Access reports, from the door's state at construction and from every delivery after it", async () => {
+
+  // A door held when the hub is built reads on, and one Access reports no rule for reads off.
+  const held = makeHub({ doorState: HELD, options: [KEEP_LOCKED] });
+  const free = makeHub({ doorState: { dps: "close", location_id: MAIN_DOOR, lock: "locked" }, options: [KEEP_LOCKED] });
+
+  assert.equal(switchService(held, AccessReservedNames.SWITCH_KEEP_LOCKED).getCharacteristic(Characteristic.On).value, true);
+  assert.equal(await triggerGet(switchService(held, AccessReservedNames.SWITCH_KEEP_LOCKED).getCharacteristic(Characteristic.On)), true);
+  assert.equal(switchService(free, AccessReservedNames.SWITCH_KEEP_LOCKED).getCharacteristic(Characteristic.On).value, false);
+
+  // The rule set and ended in Access, streamed onto a running door, moves the switch each way, and a delivery restating it moves nothing.
+  const keep = switchService(free, AccessReservedNames.SWITCH_KEEP_LOCKED);
+  const readings: unknown[] = [];
+
+  for(const entry of [ HELD, HELD, { dps: "close", location_id: MAIN_DOOR, lock: "locked" },
+    { dps: "close", location_id: MAIN_DOOR, lock: "locked", remain_unlock: { state: "unlocked", type: "keep_unlock" } }, HELD ]) {
+
+    deliverDoorState(free, entry);
+    readings.push(keep.getCharacteristic(Characteristic.On).value);
+  }
+
+  assert.deepEqual(readings, [ true, true, false, false, true ]);
+  assert.deepEqual(free.commands, [], "following Access sends nothing back to it");
+});
+
+test("a door held under the keep locked rule takes a lock from any surface as done and sends nothing, and still unlocks", async () => {
+
+  // The door reads unlocked beside its hold, so the lock accessory's write is a real request rather than the state it already shows.
+  const harness = makeHub({ doorState: { ...HELD, lock: "unlocked" }, options: ["Enable.Hub.Lock.Trigger"] });
+  const lock = lockService(harness);
+
+  await writeLock(lock, Characteristic.LockTargetState.SECURED);
+  await triggerSet(switchService(harness, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On), false);
+  await harness.mqttSet("lock", "true");
+  await settle();
+  harness.clock.advance(REVERT_DELAY_MS);
+
+  assert.deepEqual(harness.commands, [], "no surface sends a lock rule that would end the hold");
+  assert.deepEqual(harness.errors, []);
+  assert.equal(lock.getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.SECURED, "and the lock accessory is not put back");
+
+  await harness.mqttSet("lock", "false");
+  await settle();
+
+  assert.deepEqual(harness.commands, [{ options: { actor: UNLOCK_ACTOR }, verb: "unlock" }], "an unlock is sent as ever");
+});
+
+test("the Keep Locked switch is never built on a vehicle gate, even from a setting at every scope, and a held vehicle gate still closes", async () => {
+
+  const gate = makeGate({ doorState: HELD, keepAdoptionLines: true, options: [KEEP_LOCKED] });
+
+  assert.equal(hasSwitch(gate, AccessReservedNames.SWITCH_KEEP_LOCKED), false);
+  assert.deepEqual(featureLines(gate), [], "and the vehicle gate says nothing of the setting");
+
+  await gate.mqttSet("lock", "true");
+  await settle();
+
+  assert.deepEqual(gate.commands, [{ options: { doorId: MAIN_DOOR }, verb: "close" }], "a hold Access reports does not keep the vehicle gate from closing");
+
+  // Every other door of a hub carries it, the gate's pedestrian door among them, and a reader drives no door to hold.
+  assert.equal(hasSwitch(makePedestrianDoor({ options: [KEEP_LOCKED] }), AccessReservedNames.SWITCH_KEEP_LOCKED), true);
+  assert.equal(hasSwitch(makeHub({ options: [KEEP_LOCKED] }), AccessReservedNames.SWITCH_KEEP_LOCKED), true);
+  assert.equal(hasSwitch(makeHub({ options: [KEEP_LOCKED], record: testHub({ capabilities: ["is_reader"] }) }), AccessReservedNames.SWITCH_KEEP_LOCKED), false);
+  assert.equal(hasSwitch(makeHub(), AccessReservedNames.SWITCH_KEEP_LOCKED), false, "and nothing carries it by default");
+});
+
 // The plain feature option lines: each option, the labels its line reads under, the catalog's default, and the hardware that can carry its part.
 const FEATURE_LINES = [
 
   { defaultOn: true, kindLabel: "Doorbells", label: "Doorbell", option: "Hub.Doorbell", stand: makeHub },
   { defaultOn: false, kindLabel: "Doorbell automation triggers", label: "Doorbell automation trigger", option: "Hub.Doorbell.Trigger", stand: makeHub },
-  { defaultOn: false, kindLabel: "Lock automation triggers", label: "Lock automation trigger", option: "Hub.Lock.Trigger", stand: makeHub }
+  { defaultOn: false, kindLabel: "Lock automation triggers", label: "Lock automation trigger", option: "Hub.Lock.Trigger", stand: makeHub },
+  { defaultOn: false, kindLabel: "Keep Locked switches", label: "Keep Locked switch", option: "Hub.Lock.KeepLocked", stand: makeHub }
 ];
 
 test("a plain feature option's line is said once at the level that set it, a default says nothing, and a later pass repeats nothing", () => {

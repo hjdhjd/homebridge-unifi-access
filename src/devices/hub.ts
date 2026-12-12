@@ -6,12 +6,13 @@ import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT, ACCESS_WIRED_DO
 import { ACCESS_GARAGE_TRANSITION_DURATION, ACCESS_UNLOCK_ACTOR, ACCESS_WEBHOOK_EVENTS } from "../settings.ts";
 import { AccessAbortedError, AccessCapabilityError, AccessClient, AccessDeclinedError, accessMethodStates, deviceAccessMethodStates, gateSetup, isHub,
   isReader, isTamperCapable, isWiredDoorbellRing, tamperState, terminalInput } from "unifi-access";
-import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessGateSetup, AccessHub as AccessHubProjection, AccessMethod,
-  AccessOfficialDoorEntryMethod, AccessOfficialDoorUnlockActor, AccessStateDevice, AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
+import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessGateSetup, AccessHub as AccessHubProjection, AccessLockRule,
+  AccessMethod, AccessOfficialDoorEntryMethod, AccessOfficialDoorUnlockActor, AccessStateDevice, AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
 import type { CharacteristicValue, Service } from "homebridge";
 import type { DoorServiceType, HubSensorName, LogEventName } from "../policy.ts";
-import { accessMethodChoices, accessMethods, describeUnlock, deviceHasCapability, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction,
-  dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, logEventChoices, resolveDoorService, unlockAttribution, unlockGranted } from "../policy.ts";
+import { accessMethodChoices, accessMethods, describeUnlock, deviceHasCapability, doorRole, doorbellOutcome, doorbellReaderId, doorbellRingAllowed,
+  doorbellTriggerAction, dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, logEventChoices, resolveDoorService, unlockAttribution,
+  unlockGranted } from "../policy.ts";
 import { capabilityGate, findService, formatErrorMessage, getServiceName, guardedDispatch, presenceChanged, updateServices,
   validCharacteristic } from "homebridge-plugin-utils";
 import type { AccessAccessory } from "../types.ts";
@@ -170,6 +171,9 @@ const RELOCK_TIMER_KEY = "relock";
  * Access's own web interface picks when it has to choose one, and which motor serves that side stays the user's setting in Access.
  */
 const GATE_ENTRY_SIDE: AccessOfficialDoorEntryMethod = "in";
+// The lock rule the Keep Locked switch holds a door under. The rule it sends and the rule it reads back from the door's state are this one value, so the two
+// cannot name different rules.
+const KEEP_LOCKED_RULE = { type: "keep_lock" } as const satisfies AccessLockRule;
 
 /* How many buttons drive a vehicle gate its users operate by hand, read from the gate's button setup in Access, or zero for a gate driven any other way and for one
  * reporting no setup. Two or three buttons give the gate open and close commands of its own, and a third adds the stop, so the count is what decides how HomeKit's
@@ -434,6 +438,7 @@ export class AccessHub extends AccessDevice {
     this.configureTerminalInputs(pass);
     this.configureLock(pass);
     this.configureLockTrigger(pass);
+    this.configureKeepLocked(pass);
     this.configureDoorbell(pass);
     this.configureDoorbellTrigger(pass);
     this.#reconcileTopicAnswers();
@@ -1563,6 +1568,51 @@ export class AccessHub extends AccessDevice {
     service.updateCharacteristic(this.hap.Characteristic.On, false);
   }
 
+  /* Configure a switch that holds the door under Access's keep locked rule while it is on and returns the door to its schedule when it is turned off. It belongs to
+   * a hub's door like any other and never to a UA Gate's vehicle gate, whose lock Access does not report and which locks by closing, and an entry set at global or
+   * controller scope is no exception. The switch reads the rule Access reports the door held by, so it follows Access when the rule is set or ended
+   * there, and a repeat pass finds it dressed and leaves it.
+   */
+  private configureKeepLocked({ initialized }: ConfigurePass): void {
+
+    const eligible = isHub(this.uda) && (doorRole(this.uda) === "door");
+
+    if(eligible) {
+
+      this.announceFeature({ kindLabel: "Keep Locked switches", label: "Keep Locked switch", option: "Hub.Lock.KeepLocked" });
+    }
+
+    // Validate whether we should have this service enabled.
+    const { service, transition } = this.validService({ serviceType: this.hap.Service.Switch, subtype: AccessReservedNames.SWITCH_KEEP_LOCKED,
+      suffix: " Keep Locked", validate: eligible && this.hasFeature("Hub.Lock.KeepLocked") });
+
+    if(!service) {
+
+      return;
+    }
+
+    if(initialized && (transition !== "attached")) {
+
+      return;
+    }
+
+    const holding = (): boolean => this.#keepsLocked(this.#doorStateEntry);
+
+    service.getCharacteristic(this.hap.Characteristic.On).onGet(this.answering(holding));
+
+    // The switch sets or ends the rule, and a refused command puts the switch back onto the rule Access reports.
+    service.getCharacteristic(this.hap.Characteristic.On).onSet(this.answering(async (value: CharacteristicValue) => {
+
+      if(!(await this.hubDoorKeepLockedCommand(value === true))) {
+
+        this.timers.schedule(() => service.updateCharacteristic(this.hap.Characteristic.On, holding()), CHARACTERISTIC_REVERT_DELAY_MS);
+      }
+    }));
+
+    // Initialize the switch from the rule Access reports the door held by.
+    service.updateCharacteristic(this.hap.Characteristic.On, holding());
+  }
+
   /* The payload each held state topic carries, read from the state this hub holds for it. A change publishes through here, the get topics answer through here, and
    * so does the broker-session restatement, so what a subscriber hears on a change, when a session begins, and on asking is one derivation. Each arm reads the
    * source its transition site writes: the lock and position readings the door-state delivery and the gate windows settle, a terminal input's sensor as the device
@@ -2153,6 +2203,19 @@ export class AccessHub extends AccessDevice {
     return isVehicleGate(this.uda) ? undefined : entry?.lock;
   }
 
+  /* Whether Access reports the door held under its keep locked rule, from the rule its door-state entry names. The Keep Locked switch reads this, and so does a lock
+   * command deciding whether there is anything to send. An entry naming no rule reads as no hold, which is what a door reads after a restart until it next
+   * reports, because an entry seeded at connect carries none, and a reconnect keeps whatever the door last reported.
+   *
+   * @param entry - The door's door-state entry, where it has one.
+   *
+   * @returns Whether the door is held locked.
+   */
+  #keepsLocked(entry: { remain_unlock?: { type?: string } } | undefined): boolean {
+
+    return entry?.remain_unlock?.type === KEEP_LOCKED_RULE.type;
+  }
+
   /* Open the vehicle gate's unlock window: the unlocked state, the announcement of it, and the relock that ends it once the gate's travel time has run.
    *
    * Access reports no lock state for the vehicle gate and nothing back over the event stream for a command of ours, so this window is the only lock truth the gate
@@ -2437,6 +2500,25 @@ export class AccessHub extends AccessDevice {
     return this.#dispatchDoorCommand(target, hub => this.#dispatchUnlock(hub));
   }
 
+  /* Hold a hub's door under Access's keep locked rule, or end the hold and return the door to its schedule through the reset rule: the Keep Locked switch's command.
+   * The door's own handle addresses its door, and Access reports the rule back over the door-state rail, which is what the switch then reads.
+   *
+   * @param holding - Whether the door is being held rather than released.
+   *
+   * @returns `true` when the controller accepted the command.
+   */
+  private async hubDoorKeepLockedCommand(holding: boolean): Promise<boolean> {
+
+    const target = this.#resolveDoorCommand(holding ? "lock and hold" : "release the hold on");
+
+    if(!target) {
+
+      return false;
+    }
+
+    return this.#dispatchDoorCommand(target, hub => hub.setLockRule(holding ? KEEP_LOCKED_RULE : { type: "reset" }));
+  }
+
   /* Lock or unlock a hub's door: the one command every surface asking for either direction arrives at - the lock accessory, the automation trigger, the MQTT lock
    * topic and a vehicle gate's opener - whatever hardware stands behind it.
    *
@@ -2484,6 +2566,14 @@ export class AccessHub extends AccessDevice {
       }
 
       this.#openGateLockWindow();
+
+      return true;
+    }
+
+    /* A door Access holds under its keep locked rule is locked and stays so, and a lock rule sent to it would end the hold, so locking it from any surface sends
+     * nothing and answers accepted.
+     */
+    if(isLocking && this.#keepsLocked(this.#doorStateEntry)) {
 
       return true;
     }
@@ -2874,10 +2964,15 @@ export class AccessHub extends AccessDevice {
    * Both members are optional because the door-state entry carries only what the client's model has established about the door. An ABSENT member updates nothing
    * at all - not established is not a state, and writing a default for it would manufacture a reading the controller never made.
    */
-  private applyDoorState(doorState: { dps?: string; lock?: string }): void {
+  private applyDoorState(doorState: Pick<AccessDoorStateEntry, "dps" | "lock" | "remain_unlock">): void {
 
     // Whether this delivery moved anything at all, which is what the opener's own update below reads.
     let changed = false;
+
+    // The Keep Locked switch follows the rule this delivery reports the door held by, so a rule set or ended in Access reaches it, and HAP writes nothing for a
+    // reading the switch already shows.
+    this.accessory.getServiceById(this.hap.Service.Switch, AccessReservedNames.SWITCH_KEEP_LOCKED)?.updateCharacteristic(this.hap.Characteristic.On,
+      this.#keepsLocked(doorState));
 
     // Update lock state, from the reading Access reports for this door.
     const lock = this.#reportedLock(doorState);

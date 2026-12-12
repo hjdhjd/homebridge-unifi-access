@@ -53,6 +53,7 @@ export const AccessReservedNames = {
   SWITCH_ACCESSMETHOD_QR: "AccessMethod.QR",
   SWITCH_ACCESSMETHOD_TOUCHPASS: "AccessMethod.TouchPass",
   SWITCH_DOORBELL_TRIGGER: "DoorbellTrigger",
+  SWITCH_KEEP_LOCKED: "KeepLocked",
   SWITCH_LOCK_TRIGGER: "LockTrigger"
 } as const;
 

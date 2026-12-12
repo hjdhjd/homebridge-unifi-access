@@ -108,6 +108,15 @@ test("an option scoped by door role names the roles it leaves out in a sentence 
   assert.equal(probe({ doorRole: ["door"], hasCapability: ["is_hub"] }), " <BR>*Supported on UniFi Access hubs. Not supported on a UniFi Access Gate's vehicle gate.*");
 });
 
+test("the Keep Locked switch is off by default and scoped to the door role, so the page never offers it on a vehicle gate", () => {
+
+  const keepLocked = entryFor("Hub", "Lock.KeepLocked");
+
+  assert.equal(keepLocked.default, false);
+  assert.deepEqual(keepLocked.meta, { doorRole: ["door"] });
+  assert.equal(describeOptionScope(keepLocked), " <BR>*Not supported on a UniFi Access Gate's vehicle gate.*");
+});
+
 test("a category scoped to every device type renders no scope sentence", () => {
 
   for(const name of [ "Device", "Hub", "AccessMethod", "Log" ]) {
