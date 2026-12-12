@@ -84,7 +84,7 @@ The topics and messages that `homebridge-unifi-access` publishes are:
 |-------------|--------------------------------------------------------------------------------------------------------|----------------------------------
 | `doorbell`  | Hub with a doorbell                                                                                    | `true` when ringing, `false` when the ring ends.
 | `dps`       | Access Enterprise hub doors, UA Gate doors, UA Hub, UA Hub Door Mini, UA Retrofit Hub doors, UA Ultra  | `true` when open, `false` when closed, `unknown` if not wired. The door position sensor.
-| `lock`      | All hubs                                                                                               | `true` when locked, `false` when unlocked.
+| `lock`      | All hubs                                                                                               | `true` when locked, `false` when unlocked. Access reports no lock state for a UA Gate's vehicle gate, so its value is the plugin's own unlock window: `false` from an unlock until the gate is closed or its travel time has run, and `true` otherwise.
 | `rel`       | UA Hub                                                                                                 | `true` when open, `false` when closed. The remote release sensor.
 | `ren`       | UA Hub                                                                                                 | `true` when open, `false` when closed. The request to enter sensor.
 | `rex`       | UA Hub, UA Hub Door Mini, UA Ultra                                                                     | `true` when open, `false` when closed. The request to exit sensor.
@@ -115,7 +115,7 @@ The topics that `homebridge-unifi-access` subscribes to are:
 | `doorbell/get`  | Hub with a doorbell                                                                                    | `true` will trigger a publish event of the current doorbell ring status.
 | `dps/get`       | Access Enterprise hub doors, UA Gate doors, UA Hub, UA Hub Door Mini, UA Retrofit Hub doors, UA Ultra  | `true` will trigger a publish event of the current door position sensor state.
 | `lock/get`      | All hubs                                                                                               | `true` will trigger a publish event of the current lock state.
-| `lock/set`      | All hubs                                                                                               | `true` to lock, `false` to unlock. On hubs other than UA Gate, locking requires a configured lock delay interval - a door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.
+| `lock/set`      | All hubs                                                                                               | `true` to lock, `false` to unlock. A UA Gate's vehicle gate locks by closing. On every other door, locking requires a configured lock delay interval - a door left on the default momentary unlock has no relock to perform, and the request is refused with an error in the log.
 
 <!-- MQTT SUBSCRIBED:END -->
 

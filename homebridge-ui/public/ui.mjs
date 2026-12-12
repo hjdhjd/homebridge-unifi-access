@@ -5,7 +5,7 @@
 "use strict";
 
 import { CONTROLLER_LISTED_WARNING, classifyProbeResponse, deviceListResult, hasValidIdentity, makeAccessConfig, makeControllerList, readProbeRejection,
-  staleSelectionVerdict } from "./lib/webui/access-config.js";
+  staleSelectionVerdict, validOption, validOptionCategory } from "./lib/webui/access-config.js";
 import { FeatureOptions, buildCatalogIndex, enumerateScopeEntries, scopeSafeId } from "homebridge-plugin-utils/featureOptions.js";
 import { TOKEN_REFUSED_WARNING, makeControllerActions, makeControllerProbe } from "./lib/webui/controller-actions.js";
 import { addressListedElsewhere, addressListingForm } from "homebridge-plugin-utils/webui/address.js";
@@ -539,45 +539,6 @@ const repaintDeviceLinks = () => {
       node.textContent = deviceLinkName(row);
     }
   }
-};
-
-// Only show feature options that are valid for the capabilities and the hardware model of this device. Every read of the metadata channel is guarded at each step:
-// the channel itself and both of its members are optional, so an entry that declares no scope at all reaches these tests as a chain of absent values rather than a
-// throw.
-const validOption = (device, option) => {
-
-  // Every option shows at the global and controller level, because an entry set at either applies to every device beneath it that sets none of its own; only a
-  // device's own view is filtered to what that device can use.
-  if(device && (device.display_model !== "controller") && (
-    (option.meta?.hasCapability && (!device.capabilities || !option.meta.hasCapability.some(x => device.capabilities.includes(x)))) ||
-    (option.meta?.modelKey && !option.meta.modelKey.includes("all") && !option.meta.modelKey.includes(device.hardwareModel)))) {
-
-    return false;
-  }
-
-  return true;
-};
-
-// Only show feature option categories that are valid for a particular device type.
-const validOptionCategory = (device, category) => {
-
-  // Always show every category at the global and controller level.
-  if(!device || (device.display_model === "controller")) {
-
-    return true;
-  }
-
-  if(category.meta?.modelKey && !category.meta.modelKey.some(model => [ "all", device.hardwareModel ].includes(model))) {
-
-    return false;
-  }
-
-  if(category.meta?.hasCapability && (!device.capabilities || !category.meta.hasCapability.some(x => device.capabilities.includes(x)))) {
-
-    return false;
-  }
-
-  return true;
 };
 
 // The number of cards this module copy has mounted, which is what makes each clone's field ids unique within the page.

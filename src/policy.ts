@@ -64,6 +64,13 @@ export type AccessAccessoryOwnership = "current" | "foreign" | "prior";
  */
 export type AccessControllerPhase = "connecting" | "running" | "shuttingDown";
 
+/* The role a hub's door plays, which the settings page and the option catalog scope a door's options by:
+ *
+ *   - `door`: a door like any other, whose lock Access reports and whose relay the lock delay governs.
+ *   - `vehicleGate`: a UA Gate's vehicle gate, whose lock Access does not report and which closes rather than relocks.
+ */
+export type AccessDoorRole = "door" | "vehicleGate";
+
 /* The result of composing a connect identity from configuration. Either an identity the client can connect with, or the complete-sentence reason the configuration
  * does not describe one. The never-typed complements are what let a caller narrow on either member and reach the other without a cast, mirroring the library's own
  * ConnectIdentity shape.
@@ -423,9 +430,9 @@ export function multiDoorPort(device: AccessStateDevice): string | undefined {
 
 /**
  * Whether a record is a UA Gate's vehicle gate: one door of a UA Gate, bound on the port the Access device definition gives the gate operator. This is the one
- * statement of the role, read wherever the vehicle gate differs from the pedestrian door: the presentation the automatic door service resolves to, whether the door's
- * position is always reported, the garage door opener's commands, and the label the status feed shows. What the two doors share - the gate's own lock path - asks
- * the model instead.
+ * statement of the role, read wherever the vehicle gate differs from every other door, the gate's pedestrian door among them: the presentation the automatic door
+ * service resolves to, whether the door's position is always reported, its lock commands and the lock state the plugin keeps for it, the garage door opener's
+ * commands, the settings it is offered, and the status rows it shows.
  *
  * @param device - The device record to read.
  *
@@ -434,6 +441,19 @@ export function multiDoorPort(device: AccessStateDevice): string | undefined {
 export function isVehicleGate(device: AccessStateDevice): boolean {
 
   return (device.device_type === "UGT") && (multiDoorPort(device) === GATE_VEHICLE_PORT);
+}
+
+/**
+ * The role a hub's door plays, as the settings page scopes options on it: the vehicle gate, or a door like any other. It is the vehicle gate predicate answered as a
+ * value, so the UI server stamps a device row with the same reading the runtime branches on, and an option's scope names the roles it applies to in this vocabulary.
+ *
+ * @param device - The device record to read.
+ *
+ * @returns `"vehicleGate"` for a UA Gate's vehicle gate, and `"door"` for every other door.
+ */
+export function doorRole(device: AccessStateDevice): AccessDoorRole {
+
+  return isVehicleGate(device) ? "vehicleGate" : "door";
 }
 
 /* The display model each hub device type presents as. The official API answers a device's hardware type and no display model at all, while the topology document
@@ -1742,6 +1762,19 @@ export function unlockAttribution(delivery: AccessUnlockDelivery): AccessUnlockA
 }
 
 /**
+ * Whether an unlock delivery reports the door opened rather than an attempt the controller refused. The webhook names the outcome in its result, and only a granted
+ * one is an unlock: the sentence a person reads turns on it, and so does whether a door whose lock Access does not report is treated as unlocked.
+ *
+ * @param attribution - What the delivery reported.
+ *
+ * @returns `true` for a granted unlock.
+ */
+export function unlockGranted(attribution: AccessUnlockAttribution): boolean {
+
+  return attribution.result === "Access Granted";
+}
+
+/**
  * One unlock delivery as a sentence fit to show a person.
  *
  * The result decides the verb and the preposition together: a granted unlock happened "by" someone, while a refused one was attempted "for" them. An unattributed
@@ -1757,7 +1790,7 @@ export function unlockAttribution(delivery: AccessUnlockDelivery): AccessUnlockA
 export function describeUnlock(options: { attribution: AccessUnlockAttribution; door: string }): string {
 
   const { attribution, door } = options;
-  const granted = attribution.result === "Access Granted";
+  const granted = unlockGranted(attribution);
   const actor = (attribution.actor === null) ? "" : (" " + (granted ? "by" : "for") + " " + attribution.actor);
   const policy = (attribution.policy === null) ? "" : (", policy: " + attribution.policy);
 

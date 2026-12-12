@@ -8,10 +8,10 @@
 "use strict";
 
 import { ACCESS_STATUS_CONTEXT_ROUTE, AccessStatusFeed, narrowStatusContextRequest } from "../dist/webui-status.js";
-import { AccessCertificateError, AccessClient, noopLog } from "unifi-access";
+import { AccessCertificateError, AccessClient, isHub, noopLog } from "unifi-access";
 import { STATUS_EVENT, STATUS_VIEW_ROUTE, consoleLog, narrowStatusViewRequest } from "homebridge-plugin-utils";
-import { accessMethodChoices, composeConnectIdentity, controllerIdentity, deviceDisplayName, deviceSerial, doorGuardChoices, hubSensorChoices, logEventChoices,
-  membershipRecords, membershipVerdict, officialDeviceModel, serialForm } from "../dist/policy.js";
+import { accessMethodChoices, composeConnectIdentity, controllerIdentity, deviceDisplayName, deviceSerial, doorGuardChoices, doorRole, hubSensorChoices,
+  logEventChoices, membershipRecords, membershipVerdict, officialDeviceModel, serialForm } from "../dist/policy.js";
 import { featureOptionCategories, featureOptions } from "../dist/options.js";
 import { HomebridgePluginUiServer } from "@homebridge/plugin-ui-utils";
 import { composeMigrationPatch } from "../dist/options-retired.js";
@@ -81,6 +81,10 @@ const officialDevices = (grouped, users, state) => grouped.flat().filter(device 
     display_model: hardware.display_model,
     // The official listing carries no door guards, so the picker offers the whole census; a guard the ring names is always among them.
     doorGuards: doorGuardChoices({ guardIds: undefined, users }),
+    /* The role a hub's door plays, which the page scopes options on, read through the predicate the runtime branches on. A record this surface answers carries no
+     * port bindings, so every hub it lists reads as a door.
+     */
+    ...(isHub(hardware) && { doorRole: doorRole(hardware) }),
     // The hardware model the page scopes options on, which this surface's display model already is.
     hardwareModel: hardware.display_model,
     // The sensors and the logging categories this hub's model carries, as the two lists offer them.
@@ -289,15 +293,16 @@ class PluginUiServer extends HomebridgePluginUiServer {
            * several is listed as the device it becomes, and a hub that never becomes an accessory of its own - one driving several doors, or one Access assigns no
            * door - is not. Each is decorated with the plugin's device identity, computed by the function the runtime keys every read on, so what the webUI writes an
            * option entry against is what the plugin reads it back by...the browser can reach neither statement to derive one for itself. Each record also carries
-           * the hardware model the page scopes options on, read from its hardware type because a door's display model names its port, the door guard picker's list,
-           * the access methods the reader supports, and the hub pick lists, joined here from the door the device serves, the users census, and the record's own
-           * hardware, because the browser can reach none of them. Each is named as HomeKit names it once decorated, and the list is sorted by that name.
+           * the hardware model the page scopes options on, read from its hardware type because a door's display model names its port, a hub's door role read
+           * through the predicate the runtime branches on, the door guard picker's list, the access methods the reader supports, and the hub pick lists, joined here
+           * from the door the device serves, the users census, and the record's own hardware, because the browser can reach none of them. Each is named as HomeKit
+           * names it once decorated, and the list is sorted by that name.
            */
           const doors = client.state.snapshot().doors;
           const devices = [...membershipRecords(client.state.snapshot())].map(device => withHomeKitName({ ...device,
             accessMethods: accessMethodChoices(device), doorGuards: doorGuardChoices({ guardIds: doors.get(device.location_id)?.door_guard, users }),
-            hardwareModel: officialDeviceModel(device.device_type), hubSensors: hubSensorChoices(device), logEvents: logEventChoices(device),
-            serialNumber: deviceSerial(device) })).sort(byName);
+            ...(isHub(device) && { doorRole: doorRole(device) }), hardwareModel: officialDeviceModel(device.device_type), hubSensors: hubSensorChoices(device),
+            logEvents: logEventChoices(device), serialNumber: deviceSerial(device) })).sort(byName);
 
           // The controller is element 0 - the controller-as-device entry the feature options webUI selects on initial load.
           return { devices: [ controllerRecord, ...devices ], kind: "connected", tokenRefused: (client.capabilities.mode === "dual") && !client.capabilities.official };

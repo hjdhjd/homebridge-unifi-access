@@ -3,15 +3,15 @@
  * hub.ts: Unified hub and reader device class for UniFi Access.
  */
 import { ACCESS_DEVICE_UPDATE_EVENT, ACCESS_REMOTE_UNLOCK_EVENT } from "../controller/events.ts";
-import { ACCESS_UNLOCK_ACTOR, ACCESS_WEBHOOK_EVENTS } from "../settings.ts";
-import { AccessAbortedError, AccessCapabilityError, AccessClient, AccessDeclinedError, accessMethodStates, deviceAccessMethodStates, isHub, isReader,
-  isTamperCapable, tamperState, terminalInput } from "unifi-access";
-import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessHub as AccessHubProjection, AccessMethod, AccessStateDevice,
-  AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
+import { ACCESS_GARAGE_TRANSITION_DURATION, ACCESS_UNLOCK_ACTOR, ACCESS_WEBHOOK_EVENTS } from "../settings.ts";
+import { AccessAbortedError, AccessCapabilityError, AccessClient, AccessDeclinedError, accessMethodStates, deviceAccessMethodStates, gateSetup, isHub,
+  isReader, isTamperCapable, tamperState, terminalInput } from "unifi-access";
+import type { AccessDevice as AccessDeviceProjection, AccessDoorStateEntry, AccessEventPacket, AccessGateSetup, AccessHub as AccessHubProjection, AccessMethod,
+  AccessOfficialDoorEntryMethod, AccessOfficialDoorUnlockActor, AccessStateDevice, AccessTerminalInput, AccessTerminalInputFacts } from "unifi-access";
 import type { CharacteristicValue, Service } from "homebridge";
 import type { DoorServiceType, HubSensorName, LogEventName } from "../policy.ts";
 import { accessMethodChoices, accessMethods, describeUnlock, deviceHasCapability, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction,
-  dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, logEventChoices, resolveDoorService, unlockAttribution } from "../policy.ts";
+  dpsSensorEligible, hubSensorChoices, isVehicleGate, lockCommandRule, logEventChoices, resolveDoorService, unlockAttribution, unlockGranted } from "../policy.ts";
 import { capabilityGate, findService, formatErrorMessage, getServiceName, guardedDispatch, presenceChanged, updateServices,
   validCharacteristic } from "homebridge-plugin-utils";
 import type { AccessAccessory } from "../types.ts";
@@ -146,10 +146,6 @@ interface DoorCommandTarget { action: string; doorName: string; hub: AccessHubPr
 interface GateDoorTarget extends DoorCommandTarget { doorId: string }
 
 // Constants for timing.
-// How long a UA Gate's unlock window stays open before the auto-relock settles the lock back to secured. The controller reports no relock event of its own for
-// a UA Gate the way it does for other hub types, so this borrows the gate's own default travel duration as the closest available estimate of when the gate
-// has swung shut again.
-const AUTO_LOCK_DELAY_MS = 5000;
 // How long we wait after a HomeKit write before writing what it touched again: putting a characteristic back after the command behind it was refused, or checking
 // a garage door's accepted command against the evidence. The pause lets HomeKit's own write settle first, so the HomeKit client sees the correction as a fresh
 // value rather than as a race against the write it just made, and HAP's store of the written value lands ahead of the correction rather than over it.
@@ -157,15 +153,94 @@ const CHARACTERISTIC_REVERT_DELAY_MS = 50;
 // How long a dispatched doorbell ring or cancel waits before settling the trigger switch back onto the mirrored ring state: long enough for the controller's own
 // ring notification to arrive and win, short enough that a ring the notification stream never confirms is corrected while the user is still looking at the switch.
 const DOORBELL_TRIGGER_RECONCILE_DELAY_MS = 5000;
-// How long a UA Gate is given to travel when no duration has been configured for it. A gate's motion is short and much the same from one installation to the next,
-// where a garage door's travel time varies with the door, so a default serves the one and not the other.
-const GATE_TRANSITION_DURATION_MS = 5000;
+/* How long a UA Gate's vehicle gate is given to travel when no duration has been configured for it, in milliseconds: the default the duration option offers. A
+ * gate's motion is much the same from one installation to the next, where a garage door's travel time varies with the door, so a default serves the one and not
+ * the other. The same span is how long the gate's unlock window stands, because Access reports no lock state for the vehicle gate, and the travel time is the
+ * closest estimate there is of when the gate has swung shut again.
+ */
+const VEHICLE_GATE_TRAVEL_MS = ACCESS_GARAGE_TRANSITION_DURATION * 1000;
 // The key the door's transition timer is tracked under. It is stated once so the arm, the re-arm, and the cancel can never name different timers.
 const DOOR_TRANSITION_TIMER_KEY = "door-transition";
-/* The key a UA Gate door's pending relock is tracked under. One door, one relock intent: a HomeKit unlock and a remote unlock arrive under the same key, so the
- * newest relock replaces whatever was pending rather than stacking beside it, and an opening window and the close that ends it can never name different timers.
+/* The key the vehicle gate's pending relock is tracked under. One gate, one relock intent: a HomeKit unlock and every unlock Access reports arrive under the same
+ * key, so the newest relock replaces whatever was pending rather than stacking beside it, and an opening window and the close that ends it can never name different
+ * timers.
  */
 const RELOCK_TIMER_KEY = "relock";
+/* The approach a double-driveway gate's unlock names when HomeKit opens the gate. A HomeKit open names no approach of its own, so the gate is opened from the side
+ * Access's own web interface picks when it has to choose one, and which motor serves that side stays the user's setting in Access.
+ */
+const GATE_ENTRY_SIDE: AccessOfficialDoorEntryMethod = "in";
+
+/* How many buttons drive a vehicle gate its users operate by hand, read from the gate's button setup in Access, or zero for a gate driven any other way and for one
+ * reporting no setup. Two or three buttons give the gate open and close commands of its own, and a third adds the stop, so the count is what decides how HomeKit's
+ * writes reach the gate.
+ *
+ * @param setup - The gate's button setup, where Access reports one.
+ *
+ * @returns The number of buttons, or zero.
+ */
+function gateButtons(setup: AccessGateSetup | undefined): number {
+
+  return (setup?.mode === "2_2") ? setup.buttons : 0;
+}
+
+/* The vehicle gate's startup line: the button setup Access reports for it, in plain words, and what that setup means for HomeKit's commands. It also answers whether
+ * the setup changes those commands from the ones a gate with no setup takes, which is what puts the line at info level rather than debug. What a write while the gate
+ * moves sends is said only for a gate presented as a garage door opener, because a gate presented as a lock has no write while it moves.
+ *
+ * @param options - Whether the gate is presented as a garage door opener, and its button setup, where Access reports one.
+ *
+ * @returns The sentence, and whether the setup changes how HomeKit commands the gate.
+ */
+function gateSetupLine(options: { opener: boolean; setup: AccessGateSetup | undefined }): { changesCommands: boolean; sentence: string } {
+
+  const { opener, setup } = options;
+
+  // What every setup that keeps the commands a gate with no setup takes goes on to say.
+  const unchanged = ", so HomeKit opens it with an unlock" + (opener ? " and halts it when it is operated while it moves." : ".");
+
+  switch(setup?.mode) {
+
+    case undefined:
+
+      return { changesCommands: false, sentence: "Access reports no button setup for the gate" + unchanged };
+
+    case "not_setup":
+
+      return { changesCommands: false, sentence: "The gate is not set up in Access" + unchanged };
+
+    case "1_1":
+
+      return { changesCommands: false, sentence: "The gate is set up in Access to be closed by its operator" + unchanged };
+
+    case "1_2":
+
+      return { changesCommands: true, sentence: "The gate is set up in Access as a double driveway closed by its operator, so HomeKit opens it from its entry side." };
+
+    case "2_1":
+
+      return { changesCommands: false, sentence: "The gate is set up in Access to close by itself" + unchanged };
+
+    case "2_2":
+
+      switch(setup.buttons) {
+
+        case 1:
+
+          return { changesCommands: false, sentence: "The gate is set up in Access to be operated with one button" + unchanged };
+
+        case 2:
+
+          return { changesCommands: true, sentence: "The gate is set up in Access to be operated with open and close buttons, so HomeKit opens and closes it with " +
+            "those commands" + (opener ? " and sends the direction asked for when it is operated while it moves." : ".") };
+
+        case 3:
+
+          return { changesCommands: true, sentence: "The gate is set up in Access to be operated with open, stop and close buttons, so HomeKit opens" +
+            (opener ? ", closes and halts it with those commands." : " and closes it with those commands.") };
+      }
+  }
+}
 
 /* One UniFi Access hub or reader as a HomeKit accessory: its door presentation, sensors, triggers, access method switches, doorbell, and MQTT surface, all driven
  * from the controller's live state.
@@ -369,12 +444,13 @@ export class AccessHub extends AccessDevice {
 
     /* Seed our door state from what the controller has established about the door we drive, before any service is configured against it. A door the controller has
      * said nothing about, or one whose entry is silent on a member, falls back to closed and secured, the safe reading before anything has been heard. This
-     * is the one place that assumption is spelled out, for every door a hub drives, a UA Gate's included.
+     * is the one place that assumption is spelled out, for every door a hub drives, a UA Gate's included. A UA Gate's vehicle gate has no reported lock to seed
+     * from, so it starts secured, which is what it reads until an unlock opens its window.
      */
     const entry = this.#doorStateEntry;
 
     this._hkDpsState = this.toDpsState(entry?.dps ?? "close");
-    this._hkLockState = this.toLockState(entry?.lock ?? "lock");
+    this._hkLockState = this.toLockState(this.#reportedLock(entry) ?? "lock");
 
     /* Adopt whatever tamper reading our record arrived with, once, before any sensor is configured against it. Adoption is silent: a reading we are seeing for the
      * first time is not a transition anyone observed. This is deliberately the only place the record is consulted for a baseline - the configure blocks below read
@@ -396,14 +472,31 @@ export class AccessHub extends AccessDevice {
     this.accessory.context = {};
     this.platform.persistence.persist(this.accessory, { controller: this.controller.ownershipKey, id: this.id, mac: this.mac });
 
-    // A door left on the default relock behavior is not a choice the user made, so it is said at debug level. A configured interval is a deviation, and says so.
-    if(this.lockDelayInterval === undefined) {
+    /* The lock delay governs a hub's door presented as a lock, and its line is said only there: a reader drives no door, a garage door opener pulses its relay
+     * whatever the delay, and a UA Gate's vehicle gate relocks when the plugin's own window ends. A door left on the default relock behavior is not a choice the
+     * user made, so it is said at debug level. A configured interval is a deviation, and says so.
+     */
+    if(isHub(this.uda) && (this.doorServiceType === "Lock") && !isVehicleGate(this.uda)) {
 
-      this.log.debug("The door lock relay will lock five seconds after unlocking in HomeKit.");
-    } else {
+      if(this.lockDelayInterval === undefined) {
 
-      this.log.info("The door lock relay will remain unlocked %s after unlocking in HomeKit.",
-        this.lockDelayInterval === 0 ? "indefinitely" : "for " + this.lockDelayInterval.toString() + " minutes");
+        this.log.debug("The door lock relay will lock five seconds after unlocking in HomeKit.");
+      } else {
+
+        this.log.info("The door lock relay will remain unlocked %s after unlocking in HomeKit.",
+          this.lockDelayInterval === 0 ? "indefinitely" : "for " + this.lockDelayInterval.toString() + " minutes");
+      }
+    }
+
+    /* A UA Gate's vehicle gate says at every start the button setup Access reports for it, because that setup decides how HomeKit opens the gate and what a write
+     * while it moves sends, and a field report then carries what was read. A setup that changes those commands from the ones a gate with no setup takes is a
+     * deviation and is said at info level. Every other setup, and a gate reporting none, keeps those commands, so it is said at debug.
+     */
+    if(isVehicleGate(this.uda)) {
+
+      const { changesCommands, sentence } = gateSetupLine({ opener: this.doorServiceType === "GarageDoorOpener", setup: gateSetup(this.uda) });
+
+      this.log[changesCommands ? "info" : "debug"](sentence);
     }
 
     // Configure accessory information.
@@ -1244,11 +1337,13 @@ export class AccessHub extends AccessDevice {
       }
 
       /* A door already travelling is halted by a write whichever direction that write named, because operating a door mid-travel is what stops it, and a halt of an
-       * opening keeps that opening's mark. A door standing still - never moved, or halted and waiting - takes the direction the machine derives for it. The halt and
-       * the direction read the machine's own transition, so a write made while an earlier write's command is still out decides from the transition the controller
-       * has confirmed rather than from what HomeKit was shown.
+       * opening keeps that opening's mark. A vehicle gate its users operate with open and close buttons alone has no stop to send, so a write while it travels
+       * sends the direction it named, as a tap of that button does, and the machine takes that direction. Its setup is read at the write, so a gate set up anew in
+       * Access is driven the new way on the next one. A door standing still - never moved, or halted and waiting - takes the direction the machine derives for it.
+       * The halt and the direction read the machine's own transition, so a write made while an earlier write's command is still out decides from the transition
+       * the controller has confirmed rather than from what HomeKit was shown.
        */
-      const halting = (running.phase === "opening") || (running.phase === "closing");
+      const halting = ((running.phase === "opening") || (running.phase === "closing")) && !(vehicleGate && (gateButtons(gateSetup(this.uda)) === 2));
       const next: DoorTravel = halting ?
         ((running.phase === "opening") ? { lastDirection: "opening", phase: "stopped", seenOpen: running.seenOpen } : { lastDirection: "closing", phase: "stopped" }) :
         ((this.#resumedDoorDirection(running, shouldClose) === "opening") ? { phase: "opening", seenOpen: false } : { phase: "closing" });
@@ -1296,7 +1391,7 @@ export class AccessHub extends AccessDevice {
         return;
       }
 
-      // The command this write maps to on this hardware: a gate opens on its trigger and closes on the close command, both of which the shared lock command routes,
+      // The command this write maps to on this hardware: a gate opens and closes on the commands its button setup gives it, which the shared lock command routes,
       // and a door hub's opener pulses its relay whichever direction was asked for.
       const accepted = await (vehicleGate ? this.hubDoorLockCommand(shouldClose) : this.hubDoorPulseCommand());
 
@@ -1988,7 +2083,7 @@ export class AccessHub extends AccessDevice {
    *
    * A reported state moves the door only when it differs from what the door already reads, which is what lets the remote-unlock event and the door-state
    * delivery report the same transition and have it announced once: whichever reaches here first settles the door and speaks, and the one behind it finds the
-   * door settled and stays silent. A report of a door locked retires that door's pending relock as well.
+   * door settled and stays silent. A UA Gate's vehicle gate never arrives here, because Access reports no lock state for it and its window settles it instead.
    *
    * @param lockState - The lock state the door has been reported in.
    *
@@ -2001,47 +2096,77 @@ export class AccessHub extends AccessDevice {
       return false;
     }
 
-    /* A door the controller reports locked has nothing left for a pending relock of ours to do. Letting one survive would announce a close of our own over the
-     * controller's fresher reading, so the rail's report of a closing retires the window the same way our own close command does.
-     */
-    if(this.isLocked(lockState)) {
-
-      this.timers.clear(RELOCK_TIMER_KEY);
-    }
-
     this.hkLockState = lockState;
     this.#announceLockState(this.isLocked(lockState));
 
     return true;
   }
 
-  /* Open a gate door's unlock window: the unlocked state, the announcement of it, and the relock that will end it.
+  /* The lock reading Access reports for this door, from its door-state entry, or `undefined` where it reports none. A UA Gate's vehicle gate has none: the lock
+   * member Access writes for it reads the gate operator's relays rather than whether the gate stands secured, so the member is set aside and the gate's lock is the
+   * window this plugin keeps for it. The seed at adoption and every door-state delivery read the lock through here, so neither can take the relay for the gate.
    *
-   * The controller reports nothing back over the event stream for a location command of ours, and a remote unlock is that same hardware window begun on the
-   * controller's side instead, so each arrives here. That is what lets the lock topic and the log tell one story about the door whichever side opened it.
+   * @param entry - The door's door-state entry, where it has one.
    *
-   * Opening is deliberately unconditional on the state we hold. Each unlock act is its own announcement and arms the window afresh, so a door unlocked again while
-   * its window stands extends that window rather than being swallowed by the state it is already in.
+   * @returns The reported lock reading.
+   */
+  #reportedLock(entry: { lock?: string } | undefined): string | undefined {
+
+    return isVehicleGate(this.uda) ? undefined : entry?.lock;
+  }
+
+  /* Open the vehicle gate's unlock window: the unlocked state, the announcement of it, and the relock that ends it once the gate's travel time has run.
    *
-   * The announcement goes through the shared helper, so a window of ours speaks about the door in the same voice the controller's own reports are spoken in.
+   * Access reports no lock state for the vehicle gate and nothing back over the event stream for a command of ours, so this window is the only lock truth the gate
+   * has. An unlock of ours opens it, and so does every unlock Access reports at the gate, a remote unlock and a delivered badge, PIN or app unlock alike. That is
+   * what lets the lock topic and the log tell one story about the gate whoever opened it.
+   *
+   * Opening is deliberately unconditional on the state we hold. Each unlock act that reaches here is its own announcement and arms the window afresh, so a gate
+   * unlocked again while its window stands extends that window rather than being swallowed by the state it is already in; a delivered unlock is settled apart,
+   * in `#applyDeliveredGateUnlock`.
+   *
+   * The announcement goes through the shared helper, so a window of ours speaks about the gate in the same voice every other door's reported state is spoken in.
    */
   #openGateLockWindow(): void {
 
     this.hkLockState = this.hap.Characteristic.LockCurrentState.UNSECURED;
     this.#announceLockState(false);
-    this.timers.setTimeout(RELOCK_TIMER_KEY, () => this.#closeGateLockWindow(), AUTO_LOCK_DELAY_MS);
+    this.#armGateRelock();
   }
 
-  /* End a gate door's unlock window: retire the relock, and settle and announce the door when a window was genuinely standing open.
+  // Arm the relock that ends the vehicle gate's window once the gate's travel time has run.
+  #armGateRelock(): void {
+
+    this.timers.setTimeout(RELOCK_TIMER_KEY, () => this.#closeGateLockWindow(), this.doorTransitionDuration);
+  }
+
+  /* Settle a granted unlock the webhook delivered for the vehicle gate. An unlock of ours and a remote unlock come back as a delivery as well, and a delivery
+   * inside the window cannot be told apart from the delivery of the unlock that opened it, so a delivery that finds the window standing extends it and leaves the
+   * announcement to the arrival that opened it, while the delivery's own line still says who unlocked the gate. A
+   * delivery that finds the gate secured opens the window the way every unlock does.
+   */
+  #applyDeliveredGateUnlock(): void {
+
+    if(this.hkLockState === this.hap.Characteristic.LockCurrentState.UNSECURED) {
+
+      this.#armGateRelock();
+
+      return;
+    }
+
+    this.#openGateLockWindow();
+  }
+
+  /* End the vehicle gate's unlock window: retire the relock, and settle and announce the gate when a window was genuinely standing open.
    *
-   * A window ends exactly once, whether the relock expires, a close command of ours lands, or the controller reports the door secured, so the announcement is
-   * gated on the door actually standing unlocked. Whichever arrival settles the door speaks, and every later one finds it settled and stays silent. Clearing the
-   * key first is safe from the relock's own callback, because a fired one-shot has already left the registry.
+   * A window ends exactly once, whether the relock expires or a close command of ours lands, so the announcement is gated on the gate actually standing unlocked.
+   * Whichever arrival settles the gate speaks, and every later one finds it settled and stays silent. Clearing the key first is safe from the relock's own callback,
+   * because a fired one-shot has already left the registry.
    *
    * The gate reads for UNSECURED rather than against SECURED because the lock services are reconfigured through a sentinel value that no reading equals, and a
-   * "not secured" test would announce on that sentinel. Nothing is awaited between the read and the writes, so no other arrival can settle the door in between.
+   * "not secured" test would announce on that sentinel. Nothing is awaited between the read and the writes, so no other arrival can settle the gate in between.
    *
-   * The announcement goes through the shared helper, so a window of ours speaks about the door in the same voice the controller's own reports are spoken in.
+   * The announcement goes through the shared helper, so a window of ours speaks about the gate in the same voice every other door's reported state is spoken in.
    */
   #closeGateLockWindow(): void {
 
@@ -2103,8 +2228,8 @@ export class AccessHub extends AccessDevice {
     return { action, doorName, hub: this.hubProjection };
   }
 
-  /* The preamble a UA Gate door's commands take: the shared one above with the door's own identity added to it, so every gate command names the door it is for and
-   * a door that has gone refuses rather than leaving the library to resolve one.
+  /* The preamble a UA Gate's vehicle gate's commands take: the shared one above with the door's own identity added to it, so every gate command names the door it
+   * is for and a door that has gone refuses rather than leaving the library to resolve one.
    *
    * @param action - The verb a refusal names.
    *
@@ -2133,7 +2258,7 @@ export class AccessHub extends AccessDevice {
 
   /* Every failed dispatch a door command makes, reported in one sentence shape so the verb and the door read the same way whichever command sent it.
    *
-   * The attribution fallback is not one of these. It stays inside #dispatchUnlock because the refusal it answers is a retry rather than a failure, and nothing
+   * The attribution fallback is not one of these. It stays inside #dispatchAttributed because the refusal it answers is a retry rather than a failure, and nothing
    * arrives here until that retry has had its turn. Nor is the gate halt, whose failure the opener's handler says at debug, because the gate stands where its
    * travel left it either way.
    *
@@ -2157,22 +2282,23 @@ export class AccessHub extends AccessDevice {
     return true;
   }
 
-  /* Every unlock this plugin sends, naming itself as the actor behind it so the controller's activity history records the automation rather than the account the
-   * client authenticated with. Attribution is something only the published API can express, so a client holding no path to it refuses the attributed unlock at
-   * the library's own routing gate, before anything reaches the wire...that refusal is the library's statement that the attribution is unsayable here, and the
-   * answer to it is the same unlock without the actor. The retry carries the caller's options exactly as given, so the door it names is the door it named.
+  /* Every command this plugin sends that can say who sent it, naming itself as the actor behind it so the controller's activity history records the automation
+   * rather than the account the client authenticated with. Attribution is something only the published API can express, so a client holding no path to it refuses
+   * the attributed command at the library's own routing gate, before anything reaches the wire...that refusal is the library's statement that the attribution is
+   * unsayable here, and the answer to it is the same command without the actor. The retry carries everything else the caller asked for exactly as given, so the
+   * door it names is the door it named.
    *
-   * The refusal is caught by its own type alone. Every other failure is about the unlock rather than about the attribution, so it travels on to the caller's own
+   * The refusal is caught by its own type alone. Every other failure is about the command rather than about the attribution, so it travels on to the caller's own
    * reporting untouched and is never retried behind the user's back.
    *
-   * @param projection - The door control surface to dispatch on, resolved by the caller whose refusal names its own command.
-   * @param options - What the unlock carries beyond the actor, or nothing at all for hardware that drives a single door.
+   * @param verb - The command as the fallback's line names it.
+   * @param send - The library call to make, given the attribution it carries: the actor on the first attempt, and nothing on the retry.
    */
-  async #dispatchUnlock(projection: AccessHubProjection, options?: { doorId: string }): Promise<void> {
+  async #dispatchAttributed(verb: string, send: (attribution: { actor?: AccessOfficialDoorUnlockActor }) => Promise<void>): Promise<void> {
 
     try {
 
-      await projection.unlock({ ...options, actor: ACCESS_UNLOCK_ACTOR });
+      await send({ actor: ACCESS_UNLOCK_ACTOR });
     } catch(error) {
 
       if(!(error instanceof AccessCapabilityError)) {
@@ -2180,17 +2306,48 @@ export class AccessHub extends AccessDevice {
         throw error;
       }
 
-      this.log.debug("The attributed unlock was refused, so it is being sent unattributed: %s.", formatErrorMessage(error));
+      this.log.debug("The attributed %s was refused, so it is being sent unattributed: %s.", verb, formatErrorMessage(error));
 
-      await projection.unlock(options);
+      await send({});
     }
   }
 
-  /* Close a UA Gate's door through the library's own close command, the verb that hardware answers for the closing direction. The unlock this hub's opening
-   * direction sends opens a two-button gate whichever direction it was asked for, so every surface that asks a gate door to lock arrives here instead.
+  /* Every unlock this plugin sends, attributed through the dispatch above.
    *
-   * The controller reports nothing back over the event stream for a command of ours, so an accepted close hands the door to #closeGateLockWindow rather than
-   * waiting on an event that never arrives: without that, the write that asked for the close would push the door's stale unlocked state straight back at HomeKit.
+   * @param projection - The door control surface to dispatch on, resolved by the caller whose refusal names its own command.
+   * @param options    - What the unlock carries beyond the actor: the door it names and the approach of a double driveway it is for, or nothing at all for hardware
+   *                     that drives a single door.
+   */
+  async #dispatchUnlock(projection: AccessHubProjection, options: { doorId?: string; entryMethod?: AccessOfficialDoorEntryMethod } = {}): Promise<void> {
+
+    await this.#dispatchAttributed("unlock", attribution => projection.unlock({ ...options, ...attribution }));
+  }
+
+  /* Open a UA Gate's vehicle gate the way its button setup in Access opens it. A gate driven by two or three buttons takes its own open command, the command
+   * Access's own app sends it, rather than an unlock that only happens to open it; a double driveway takes an unlock naming its entry side; and every other setup,
+   * and a gate reporting none, takes the plain unlock. Each goes through the attributed dispatch, so each falls back the same way on a client that cannot carry the
+   * actor.
+   *
+   * @param options - The door control surface to dispatch on, the gate's door, and the setup the command read.
+   */
+  async #dispatchGateOpen({ doorId, hub, setup }: { doorId: string; hub: AccessHubProjection; setup: AccessGateSetup | undefined }): Promise<void> {
+
+    if(gateButtons(setup) > 1) {
+
+      await this.#dispatchAttributed("open", attribution => hub.open({ ...attribution, doorId }));
+
+      return;
+    }
+
+    await this.#dispatchUnlock(hub, { doorId, ...((setup?.mode === "1_2") && { entryMethod: GATE_ENTRY_SIDE }) });
+  }
+
+  /* Close a UA Gate's vehicle gate through the library's own close command, the verb that hardware answers for the closing direction whatever its button setup.
+   * The command this gate's opening direction sends opens it whichever direction it was asked for, so every surface that asks the vehicle gate to lock arrives
+   * here instead.
+   *
+   * The controller reports nothing back over the event stream for a command of ours, so an accepted close hands the gate to #closeGateLockWindow rather than
+   * waiting on an event that never arrives: without that, the write that asked for the close would push the gate's stale unlocked state straight back at HomeKit.
    *
    * @returns `true` when the controller accepted the close.
    */
@@ -2251,29 +2408,32 @@ export class AccessHub extends AccessDevice {
    */
   private async hubDoorLockCommand(isLocking: boolean): Promise<boolean> {
 
-    /* Either door of a UA Gate answers the locking direction with a close. Routing it here rather than at each surface that asks for it means the lock accessory,
+    /* A UA Gate's vehicle gate answers the locking direction with a close. Routing it here rather than at each surface that asks for it means the lock accessory,
      * the automation trigger, the MQTT topic, and the garage door opener all reach that verb through the one path they already share.
      */
-    if(isLocking && (this.uda.device_type === "UGT")) {
+    if(isLocking && isVehicleGate(this.uda)) {
 
       return this.hubDoorCloseCommand();
     }
 
     const action = isLocking ? "lock" : "unlock";
 
-    /* Either door of a UA Gate is opened through the library's own unlock, which chooses the rail the client's identity can carry it on and absorbs the wire shape
-     * on our behalf. Only the unlock direction reaches here, the close command above having taken the other one.
+    /* The vehicle gate is opened through the library's own command naming its door, the one its button setup in Access gives it, which chooses the rail the
+     * client's identity can carry it on and absorbs the wire shape on our behalf, and the window that opening starts is the gate's lock state. The setup is read at
+     * the command rather than held, so a gate set up anew in Access is opened the new way on the next one, and a refusal names the command that was sent. Only the
+     * unlock direction reaches here, the close command above having taken the other one.
      */
-    if(this.uda.device_type === "UGT") {
+    if(isVehicleGate(this.uda)) {
 
-      const target = this.#resolveGateDoor(action);
+      const setup = gateSetup(this.uda);
+      const target = this.#resolveGateDoor((gateButtons(setup) > 1) ? "open" : action);
 
       if(!target) {
 
         return false;
       }
 
-      if(!(await this.#dispatchDoorCommand(target, hub => this.#dispatchUnlock(hub, { doorId: target.doorId })))) {
+      if(!(await this.#dispatchDoorCommand(target, hub => this.#dispatchGateOpen({ doorId: target.doorId, hub, setup })))) {
 
         return false;
       }
@@ -2290,8 +2450,10 @@ export class AccessHub extends AccessDevice {
       return true;
     }
 
-    // For hub types other than UA Gate, this is the lock-rule path every lock surface shares: a plain momentary unlock on the default settings, and a lock rule
-    // otherwise. A garage door opener on this hardware is the momentary pulse instead.
+    /* Every other door, a UA Gate's pedestrian door among them, takes the lock-rule path every lock surface shares: a plain momentary unlock on the default
+     * settings, and a lock rule otherwise. Its handle addresses its own door, and Access reports its lock back over the door-state rail. A garage door opener on
+     * this hardware is the momentary pulse instead.
+     */
     const target = this.#resolveDoorCommand(action);
 
     if(!target) {
@@ -2299,7 +2461,8 @@ export class AccessHub extends AccessDevice {
       return false;
     }
 
-    // What this command should carry. Only a door hub consults it: a UA Gate door is unlocked outright and relocked on a timer of our own, and it has already returned.
+    // What this command should carry. Only a door on this path consults it: the vehicle gate is opened outright and relocked on a timer of our own, and it has
+    // already returned.
     const decision = lockCommandRule({ delayInterval: this.lockDelayInterval, isLocking });
 
     /* A relock is only ours to make where the relay carries a rule to reset, so a door on the default settings is told so rather than left to wonder. A garage door
@@ -2370,11 +2533,12 @@ export class AccessHub extends AccessDevice {
     }
   }
 
-  /* How long this door's travel is modeled as taking, in milliseconds, or zero for a door whose travel is not modeled at all. It is read at every write, and a
-   * transition already running keeps the timer it armed.
+  /* How long this door's travel is modeled as taking, in milliseconds, or zero for a door whose travel is not modeled at all. It is read at every write and at
+   * every opening of the vehicle gate's unlock window, and a transition or a window already running keeps the timer it armed.
    *
-   * A UA Gate with nothing configured falls back to the window that hardware is given, because its motion is short and much the same everywhere. Every other
-   * family renders instantly until a duration has been configured for it, which is the setting's whole purpose.
+   * A UA Gate's vehicle gate with nothing configured falls back to the default the duration option offers, because its motion is much the same everywhere, and
+   * the same span is how long its unlock window stands however it is presented. Every other door renders instantly until a duration has been configured for
+   * it, which is the setting's whole purpose.
    */
   private get doorTransitionDuration(): number {
 
@@ -2385,7 +2549,7 @@ export class AccessHub extends AccessDevice {
       return configured * 1000;
     }
 
-    return isVehicleGate(this.uda) ? GATE_TRANSITION_DURATION_MS : 0;
+    return isVehicleGate(this.uda) ? VEHICLE_GATE_TRAVEL_MS : 0;
   }
 
   /* Where the door stands, as the pair of characteristics that describe it: the position HomeKit is shown and the target that agrees with it. Deriving both
@@ -2442,9 +2606,9 @@ export class AccessHub extends AccessDevice {
   /* Which way a write moves the door, from where the machine stands, for both hardware families in one place so the direction shown can never disagree with the
    * verb dispatched.
    *
-   * A gate answers to two distinct verbs - the trigger opens it and the close command closes it - so it travels the way the write named, from a halt exactly as
-   * from a standstill. A momentary operator answers to one input that carries no direction at all, so a pulse against a halted door reverses whatever travel the
-   * halt interrupted, whichever direction HomeKit asked for.
+   * A gate answers to distinct verbs, one opening it and the close command closing it, so it travels the way the write named, from a halt exactly as from a
+   * standstill, and a gate driven by open and close buttons alone from a travel as well. A momentary operator answers to one input that carries no direction at
+   * all, so a pulse against a halted door reverses whatever travel the halt interrupted, whichever direction HomeKit asked for.
    *
    * @param running     - The transition the machine runs.
    * @param shouldClose - Whether the write asked for the closed position.
@@ -2689,8 +2853,10 @@ export class AccessHub extends AccessDevice {
     // Whether this delivery moved anything at all, which is what the opener's own update below reads.
     let changed = false;
 
-    // Update lock state.
-    if(doorState.lock !== undefined) {
+    // Update lock state, from the reading Access reports for this door.
+    const lock = this.#reportedLock(doorState);
+
+    if(lock !== undefined) {
 
       /* The opener renders from the position sensor and the relay together, so this delivery holds its update until the position reading below has landed as
        * well. Rendering from a half-applied pair would announce a state the door was never in, and would settle a running travel on the stale half of it.
@@ -2699,7 +2865,7 @@ export class AccessHub extends AccessDevice {
 
       try {
 
-        changed = this.#applyLockState(this.toLockState(doorState.lock)) || changed;
+        changed = this.#applyLockState(this.toLockState(lock)) || changed;
       } finally {
 
         this.#doorStateApplying = false;
@@ -2742,17 +2908,17 @@ export class AccessHub extends AccessDevice {
       return;
     }
 
-    if(this.uda.device_type === "UGT") {
+    if(isVehicleGate(this.uda)) {
 
-      // The same hardware window a command of ours opens, begun on the controller's side instead, so it is settled and announced through the same helper.
+      // The same window a command of ours opens, begun on the controller's side instead, so it is settled and announced through the same helper.
       this.#openGateLockWindow();
 
       return;
     }
 
-    /* A hub other than a gate has no window of its own to open: its relock is the controller's own relay, reported back over the door-state rail. So the unlock
-     * is applied here as one more reported reading, and an unlock the door-state rail has already delivered finds the door settled and stays silent rather than
-     * announcing the same unlock a second time.
+    /* Every other door, a UA Gate's pedestrian door among them, has no window of its own to open: its relock is the controller's own relay, reported back over the
+     * door-state rail. So the unlock is applied here as one more reported reading, and an unlock the door-state rail has already delivered finds the door settled
+     * and stays silent rather than announcing the same unlock a second time.
      */
     this.#applyLockState(this.hap.Characteristic.LockCurrentState.UNSECURED);
   }
@@ -2967,8 +3133,10 @@ export class AccessHub extends AccessDevice {
    * Ownership is the door alone. The hub that drives a door owns that door's unlocks, and the reader that presented the credential never publishes them, so one
    * physical unlock reaches exactly one accessory rather than every accessory that took part in it.
    *
-   * Nothing here touches HomeKit state. The notification socket owns lock state and already reports the transition; this rail carries the attribution that socket
-   * has no room for, which is why an attributed unlock produces the socket's line and this one rather than either replacing the other.
+   * For a door whose lock Access reports, nothing here touches HomeKit state. The notification socket owns that lock state and already reports the transition;
+   * this rail carries the attribution that socket has no room for, which is why an attributed unlock produces the socket's line and this one rather than either
+   * replacing the other. A UA Gate's vehicle gate is the exception: Access reports no lock state for it, and this delivery is where a badge, PIN or app unlock at
+   * the gate is reported, so a granted one settles the gate's unlock window as every unlock Access reports there does.
    */
   private handleUnlockDelivery(delivery: AccessConsumedWebhookDelivery<typeof ACCESS_WEBHOOK_EVENTS.doorUnlock>): void {
 
@@ -2978,6 +3146,11 @@ export class AccessHub extends AccessDevice {
     }
 
     const attribution = unlockAttribution(delivery);
+
+    if(isVehicleGate(this.uda) && unlockGranted(attribution)) {
+
+      this.#applyDeliveredGateUnlock();
+    }
 
     this.#publishTopic({ key: "unlock", payload: JSON.stringify(attribution) });
 

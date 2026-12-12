@@ -50,9 +50,8 @@ const BINDING_NAME = "Test Door";
 // behind them answers.
 const UNLOCK_ACTOR = { id: "homebridge-unifi-access", name: "Homebridge" };
 
-// The pause the plugin gives HomeKit's own write before putting a refused characteristic back, and the delay a UA Gate's self-managed relock uses.
+// The pause the plugin gives HomeKit's own write before putting a refused characteristic back.
 const REVERT_DELAY_MS = 50;
-const RELOCK_DELAY_MS = 5000;
 
 // The window a dispatched doorbell ring or cancel is given before the trigger switch settles back onto the ring state the controller reports.
 const DOORBELL_RECONCILE_DELAY_MS = 5000;
@@ -62,10 +61,12 @@ const LOG_PREFIX = "Test Hub [UA Hub]: ";
 // What opens a line the controller's own logger took, so an arm tells the controller's level apart from the plugin's and the device's.
 const CONTROLLER_PREFIX = "Controller: ";
 
-// The travel time the machine arms configure their doors with, and the window a UA Gate falls back to when nothing has been configured for it.
+/* The travel time the machine arms configure their doors with, and the travel a UA Gate's vehicle gate falls back to when nothing has been configured for it, which
+ * is also how long the gate's unlock window stands before its relock.
+ */
 const TRAVEL_SECONDS = 12;
 const TRAVEL_MS = 12000;
-const GATE_TRAVEL_MS = 5000;
+const GATE_TRAVEL_MS = 15000;
 
 /* A main door whose position sensor reads open, with the relay locked. An arm about a travel and the halt of one stands its door here, so the travel it commands runs
  * until a halt or its expiry ends it: a closing commanded on a door already reading closed is over once its command comes back.
@@ -133,7 +134,7 @@ function makeAccessory(existing: Service[]): TestAccessAccessory {
 // A door command the hub dispatched to the library, as the arm driving it sees it: the verb, the options it carried, and the rule a lock-rule command asked for.
 interface RecordedCommand {
 
-  options?: { actor?: { id: string; name: string }; doorId?: string };
+  options?: { actor?: { id: string; name: string }; doorId?: string; entryMethod?: string };
   rule?: unknown;
   verb: string;
 }
@@ -326,9 +327,11 @@ function makeHub(options: HubOptions = {}): HubHarness {
       return options.doorId ?? MAIN_DOOR;
     },
     hubId: options.hubId ?? record.unique_id,
+    open: async (opts?: { actor?: { id: string; name: string }; doorId?: string }): Promise<void> => dispatch({ options: opts, verb: "open" }),
     setLockRule: async (rule: unknown, opts?: { doorId?: string }): Promise<void> => dispatch({ options: opts, rule, verb: "setLockRule" }),
     stop: async (opts?: { doorId?: string }): Promise<void> => dispatch({ options: opts, verb: "stop" }),
-    unlock: async (opts?: { actor?: { id: string; name: string }; doorId?: string }): Promise<void> => dispatch({ options: opts, verb: "unlock" })
+    unlock: async (opts?: { actor?: { id: string; name: string }; doorId?: string; entryMethod?: string }): Promise<void> => dispatch({ options: opts,
+      verb: "unlock" })
   };
 
   /* The Access application's own endpoint, which only a credentialed client reaches and a token-only client holds none of. Every command a hub sends goes through
@@ -624,6 +627,13 @@ function sidePort(doorId: string): Record<string, unknown> {
 function makeGate(options: HubOptions = {}): HubHarness {
 
   return makeHub({ credentials: true, record: testHub({ device_type: "UGT", extensions: [mainPort(MAIN_DOOR)] }), ...options });
+}
+
+// The same vehicle gate with a button setup written into its port's configuration, as Access keeps one.
+function makeSetupGate(setup: NonNullable<Parameters<typeof gatePort>[0]["setup"]>, options: HubOptions = {}): HubHarness {
+
+  return makeGate({ record: testHub({ device_type: "UGT", extensions: [gatePort({ deviceId: HUB_ID, doorId: MAIN_DOOR, name: BINDING_NAME, port: "port1",
+    relayKey: GATE_OPERATOR_RELAY, setup })] }), ...options });
 }
 
 /* A UA Gate's pedestrian door, the door its port 2 drives, with the same client behind it. It is one door of a gate driving both, so its record is its port's own
@@ -926,8 +936,8 @@ async function writeLock(service: Service, target: number): Promise<void> {
   await triggerSet(service.getCharacteristic(Characteristic.LockTargetState), target);
 }
 
-// An unlock delivery naming one door, in the shape the live capture carries.
-function unlockDelivery(options: { door?: string; doorName?: string } = {}): unknown {
+// An unlock delivery naming one door, in the shape the live capture carries, granted unless an arm names the result.
+function unlockDelivery(options: { door?: string; doorName?: string; result?: string } = {}): unknown {
 
   return {
 
@@ -943,7 +953,7 @@ function unlockDelivery(options: { door?: string; doorName?: string } = {}): unk
         policy_id: "",
         policy_name: "",
         reader_id: "",
-        result: "Access Granted",
+        result: options.result ?? "Access Granted",
         time: "2026-08-15 16:03:48 -0500 CDT"
       }
     },
@@ -1079,6 +1089,77 @@ test("an unlock on a door this hub does not drive is not its business", () => {
   assert.deepEqual(harness.lines, []);
 });
 
+test("a granted unlock delivered for a vehicle gate opens its window as every unlock Access reports there does, its attribution line unchanged", () => {
+
+  const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
+  const tile = lockService(gate);
+
+  // A badge, PIN or app unlock at the gate reaches the plugin as this delivery, which names the door it opened, and Access reports no lock state for the gate.
+  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR, doorName: "Main Gate" }));
+
+  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
+  assert.deepEqual(lockPayloads(gate), ["false"]);
+  assert.deepEqual(gate.lines, [ LOG_PREFIX + "Gate unlocked.", LOG_PREFIX + "Main Gate unlocked by webhook delivery probe (NFC credential)." ]);
+
+  // The window runs the gate's travel time and ends on its relock, exactly as one an unlock of ours opened.
+  gate.clock.advance(GATE_TRAVEL_MS - 1);
+
+  assert.deepEqual(lockPayloads(gate), ["false"]);
+
+  gate.clock.advance(1);
+
+  assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
+  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+});
+
+test("a delivery repeating an unlock the vehicle gate's window already announced extends the window and says only who unlocked the gate", async () => {
+
+  const gate = makeGate();
+
+  // An unlock of ours opens the window, and Access delivers that same unlock back by webhook part way through it.
+  await gate.mqttSet("lock", "false");
+  await settle();
+  gate.clock.advance(GATE_TRAVEL_MS / 2);
+  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR, doorName: "Main Gate" }));
+
+  assert.deepEqual(lockPayloads(gate), ["false"], "the delivery publishes no second unlocked state");
+  assert.equal(lineCount(gate, "Gate unlocked."), 1, "and the unlock is announced once");
+  assert.equal(lineCount(gate, "Main Gate unlocked by webhook delivery probe (NFC credential)."), 1, "while the delivery's own line still says who unlocked it");
+
+  // The delivery re-armed the relock, so the window stands a whole travel time from the delivery rather than from the unlock it repeated.
+  gate.clock.advance(GATE_TRAVEL_MS / 2);
+
+  assert.deepEqual(lockPayloads(gate), ["false"]);
+
+  gate.clock.advance(GATE_TRAVEL_MS / 2);
+
+  assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
+  assert.equal(lineCount(gate, "Gate locked."), 1);
+});
+
+test("a refused unlock, or one at another door, opens no vehicle gate window, and a delivery to any other door moves no lock", () => {
+
+  const gate = makeGate();
+
+  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR, doorName: "Main Gate", result: "Access Denied" }));
+  gate.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: "another-door" }));
+
+  assert.deepEqual(lockPayloads(gate), [], "an attempt Access refused is no unlock, and another door's unlock is not this gate's");
+  assert.deepEqual(gate.lines, [LOG_PREFIX + "Main Gate unlock refused for webhook delivery probe (NFC credential)."]);
+
+  gate.clock.advance(GATE_TRAVEL_MS);
+
+  assert.deepEqual(lockPayloads(gate), []);
+
+  // A door whose lock Access reports takes its lock from the stream alone, the gate's pedestrian door among them, so a granted delivery there moves nothing.
+  const door = makePedestrianDoor();
+
+  door.deliver(ACCESS_WEBHOOK_EVENTS.doorUnlock, unlockDelivery({ door: MAIN_DOOR }));
+
+  assert.deepEqual(lockPayloads(door), []);
+  assert.equal(lockService(door).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+});
+
 test("a hub inside its removal window answers null rather than throwing out of a shared dispatch", () => {
 
   /* Every hub on a controller sees every delivery, so a hub whose device has left controller state must not take its siblings down with it. The library's own
@@ -1099,7 +1180,7 @@ test("a hub inside its removal window answers null rather than throwing out of a
 });
 
 /* A UA Gate's vehicle gate whose relay rows report it secured. An arm pairs it with a door state map that disagrees, so what adoption pushed can be told apart from
- * what the record alone would have rendered: a gate door takes its first reading from its door's entry, and the relay rows are never read for it.
+ * what the record alone would have rendered: the relay rows are never read for the gate, and nor is its entry's lock.
  */
 function securedGate(options: HubOptions = {}): HubHarness {
 
@@ -1120,20 +1201,27 @@ test("a UA Gate door with no door state entry starts locked, and one whose entry
   assert.equal(lockService(unread).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
 });
 
-test("a UA Gate adopts its main door's lock from the door state map rather than leaving the record's reading in HomeKit", () => {
+test("a UA Gate's vehicle gate starts locked whatever its door state map says, and its pedestrian door adopts its lock from the map", () => {
 
-  /* The distinguishing input: the relay row every service is built from says secured, and the controller's own door state map says the gate is standing open.
-   * A seed that stops at the backing field leaves the lock reading secured until the door next moves.
+  /* The distinguishing input: the controller's own door state map says the vehicle gate is unlocked, which for that gate is its operator's relays rather than its
+   * lock. Its lock is the window the plugin keeps, and no window is standing at adoption, so a seed reading the map's lock for it is a red test here.
    */
   const gate = securedGate({ doorStates: new Map([[ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ]]),
     options: ["Enable.Hub.Door.Service=Lock"] });
 
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
-  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.UNSECURED);
+  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+  assert.equal(lockService(gate).getCharacteristic(Characteristic.LockTargetState).value, Characteristic.LockTargetState.SECURED);
 
-  // Adoption is not a transition anyone observed, so it reaches the characteristics and publishes nothing but the device's availability.
+  // Adoption is not a transition anyone observed, so it publishes nothing but the device's availability.
   assert.deepEqual(gate.publishes, [adoptionStatement(gate)]);
   assert.deepEqual(gate.lines, []);
+
+  // The pedestrian door is a door like any other, so it adopts the lock the map reports for it, as silently.
+  const door = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ]]) });
+
+  assert.equal(lockService(door).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
+  assert.deepEqual(door.publishes, [adoptionStatement(door)]);
+  assert.deepEqual(door.lines, []);
 });
 
 test("a UA Gate whose door state map agrees with its record adopts silently and renders the same reading", () => {
@@ -2332,11 +2420,12 @@ test("a UA Hub restates each terminal input whose sensor stands with its termina
     [ "ren", "false", false ], [ "rex", "true", false ] ]);
 });
 
-test("a UA Gate's vehicle gate restates its position and its lock, and its pedestrian door its position only where its sensor is wired", () => {
+test("a UA Gate's vehicle gate restates its position and its window's lock, and its pedestrian door its position only where its sensor is wired", () => {
 
+  // The map's unlocked reading is the gate operator's relays, which the gate sets aside, so it restates the window it keeps, shut at adoption.
   const gate = makeGate({ doorStates: new Map([[ MAIN_DOOR, { dps: "open", location_id: MAIN_DOOR, lock: "unlock" } ]]) });
 
-  assert.deepEqual(restatedIn(restoreSession(gate.mqtt)), [ [ "dps", "true", false ], [ "lock", "false", false ] ]);
+  assert.deepEqual(restatedIn(restoreSession(gate.mqtt)), [ [ "dps", "true", false ], [ "lock", "true", false ] ]);
 
   const wired = makePedestrianDoor({ doorStates: new Map([[ MAIN_DOOR, { dps: "close", location_id: MAIN_DOOR, lock: "lock" } ]]) });
 
@@ -2448,9 +2537,10 @@ test("every get topic answers exactly what the session restates on it", async ()
   const gateRestated = restatedIn(restoreSession(gate.mqtt)).map(([ tail, payload ]) => tail + "=" + payload);
   const hubRestated = restatedIn(restoreSession(hub.mqtt)).map(([ tail, payload ]) => tail + "=" + payload);
 
-  // The gate restates every held state topic it carries, and the door hub its lock, carrying no position sensor. The momentary doorbell is never restated, which the
-  // arm about the momentary topics covers.
-  assert.deepEqual(gateRestated, [ "dps=true", "lock=false" ]);
+  /* The gate restates every held state topic it carries, its lock being the window it keeps rather than the map's reading, and the door hub its lock, carrying no
+   * position sensor. The momentary doorbell is never restated, which the arm about the momentary topics covers.
+   */
+  assert.deepEqual(gateRestated, [ "dps=true", "lock=true" ]);
   assert.deepEqual(hubRestated, ["lock=true"]);
 
   // Each get answers what the session restated on its topic. The gets are read after the session, so both answers describe the same held state.
@@ -2846,6 +2936,145 @@ test("a UA Gate's opener closes through the close command and opens through the 
   assert.equal(opening.requests.length, 0, "the opening direction goes through the library's rail rather than an endpoint composed here");
 });
 
+/* Every button setup a vehicle gate's port can carry, and none at all: the opening command each one sends, and the startup line it says, at the level it says it.
+ * A setup that keeps the commands a gate with no setup takes says its line at debug, and one that changes them says it at info. A button count written as text
+ * is what the library reads as one button, which is the shape a field report would carry if Access wrote the count that way.
+ */
+const SETUP_UNCHANGED = ", so HomeKit opens it with an unlock and halts it when it is operated while it moves.";
+const GATE_SETUPS = [
+
+  { info: false, line: "Access reports no button setup for the gate" + SETUP_UNCHANGED, open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, setup: {},
+    verb: "unlock" },
+  { info: false, line: "The gate is not set up in Access" + SETUP_UNCHANGED, open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, setup: { closeAction: "" },
+    verb: "unlock" },
+  { info: false, line: "The gate is set up in Access to be closed by its operator" + SETUP_UNCHANGED, open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR },
+    setup: { closeAction: "by_operator", driveway: "single" }, verb: "unlock" },
+  { info: true, line: "The gate is set up in Access as a double driveway closed by its operator, so HomeKit opens it from its entry side.",
+    open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR, entryMethod: "in" }, setup: { closeAction: "by_operator", driveway: "double" }, verb: "unlock" },
+  { info: false, line: "The gate is set up in Access to close by itself" + SETUP_UNCHANGED, open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR },
+    setup: { closeAction: "by_gate" }, verb: "unlock" },
+  { info: false, line: "The gate is set up in Access to be operated with one button" + SETUP_UNCHANGED, open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR },
+    setup: { buttons: 1, closeAction: "by_user" }, verb: "unlock" },
+  { info: false, line: "The gate is set up in Access to be operated with one button" + SETUP_UNCHANGED, open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR },
+    setup: { buttons: "2", closeAction: "by_user" }, verb: "unlock" },
+  { info: true, line: "The gate is set up in Access to be operated with open and close buttons, so HomeKit opens and closes it with those commands and sends the " +
+    "direction asked for when it is operated while it moves.", open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, setup: { buttons: 2, closeAction: "by_user" },
+  verb: "open" },
+  { info: true, line: "The gate is set up in Access to be operated with open, stop and close buttons, so HomeKit opens, closes and halts it with those commands.",
+    open: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, setup: { buttons: 3, closeAction: "by_user" }, verb: "open" }
+];
+
+test("a vehicle gate opens through the command its button setup gives it, closes through close, and says its setup at every start at the level it calls for",
+  async () => {
+
+    // Each setup stands its own gate on its own clock, so the arms run side by side.
+    await Promise.all(GATE_SETUPS.map(async ({ info, line, open, setup, verb }) => {
+
+      const label = JSON.stringify(setup);
+      const gate = makeSetupGate(setup, { keepAdoptionLines: true, options: ["Enable.Log.Debug"] });
+
+      // The startup line is said once, at info for a setup that changes the commands and at debug for one that keeps them, and never at the other level.
+      assert.deepEqual([ gate.lines.filter(said => said === (LOG_PREFIX + line)).length, gate.debugs.filter(said => said === (LOG_PREFIX + line)).length ],
+        info ? [ 1, 0 ] : [ 0, 1 ], label);
+
+      await gate.mqttSet("lock", "false");
+      await settle();
+
+      // The opening is the setup's own command, and the window it starts is the one every unlock of the vehicle gate starts.
+      assert.deepEqual(gate.commands, [{ options: open, verb }], label);
+      assert.deepEqual(lockPayloads(gate), ["false"], label);
+
+      await gate.mqttSet("lock", "true");
+      await settle();
+
+      assert.deepEqual(gate.commands.at(-1), { options: { doorId: MAIN_DOOR }, verb: "close" }, "every setup closes through close: " + label);
+      assert.deepEqual(lockPayloads(gate), [ "false", "true" ], label);
+    }));
+
+    // The pedestrian door is no gate, so it says no setup line at all.
+    assert.equal(makePedestrianDoor({ keepAdoptionLines: true, options: ["Enable.Log.Debug"] }).debugs.filter(said => said.includes("button setup")).length, 0);
+  });
+
+test("a vehicle gate presented as a lock says its setup line without what a write while it moves would send, because a lock has no such write", () => {
+
+  const LOCK_LINES = [
+    { info: false, line: "Access reports no button setup for the gate, so HomeKit opens it with an unlock.", setup: {} },
+    { info: true, line: "The gate is set up in Access to be operated with open and close buttons, so HomeKit opens and closes it with those commands.",
+      setup: { buttons: 2, closeAction: "by_user" } },
+    { info: true, line: "The gate is set up in Access to be operated with open, stop and close buttons, so HomeKit opens and closes it with those commands.",
+      setup: { buttons: 3, closeAction: "by_user" } }
+  ];
+
+  for(const { info, line, setup } of LOCK_LINES) {
+
+    const gate = makeSetupGate(setup, { keepAdoptionLines: true, options: [ "Enable.Hub.Door.Service=Lock", "Enable.Log.Debug" ] });
+
+    assert.deepEqual([ gate.lines.filter(said => said === (LOG_PREFIX + line)).length, gate.debugs.filter(said => said === (LOG_PREFIX + line)).length ],
+      info ? [ 1, 0 ] : [ 0, 1 ], JSON.stringify(setup));
+  }
+});
+
+test("a vehicle gate operated while it moves takes the direction asked for when it has open and close buttons alone, and halts on every other setup",
+  async () => {
+
+    await Promise.all(GATE_SETUPS.map(async ({ setup, verb }) => {
+
+      const label = JSON.stringify(setup);
+      const twoButtons = (setup.buttons === 2) && (setup.closeAction === "by_user");
+
+      // Closing, then asked to open before it arrives.
+      const closing = makeSetupGate(setup, { doorState: STANDING_OPEN });
+
+      await writeTarget(closing, Characteristic.TargetDoorState.CLOSED);
+      await writeTarget(closing, Characteristic.TargetDoorState.OPEN);
+
+      assert.deepEqual(closing.commands.map(command => command.verb), [ "close", twoButtons ? verb : "stop" ], label);
+      assert.equal(openerService(closing).getCharacteristic(Characteristic.CurrentDoorState).value,
+        twoButtons ? Characteristic.CurrentDoorState.OPENING : Characteristic.CurrentDoorState.STOPPED, label);
+
+      // Opening, then asked to close before it arrives.
+      const opening = makeSetupGate(setup, { doorState: STANDING_OPEN });
+
+      await writeTarget(opening, Characteristic.TargetDoorState.OPEN);
+      await writeTarget(opening, Characteristic.TargetDoorState.CLOSED);
+
+      assert.deepEqual(opening.commands.map(command => command.verb), [ verb, twoButtons ? "close" : "stop" ], label);
+      assert.equal(openerService(opening).getCharacteristic(Characteristic.CurrentDoorState).value,
+        twoButtons ? Characteristic.CurrentDoorState.CLOSING : Characteristic.CurrentDoorState.STOPPED, label);
+
+      // A direction the travel already runs is sent again and taken afresh on a two-button gate, which a tap of that button does too.
+      if(twoButtons) {
+
+        await writeTarget(opening, Characteristic.TargetDoorState.CLOSED);
+
+        assert.deepEqual(opening.commands.map(command => command.verb), [ "open", "close", "close" ]);
+        assert.equal(openerService(opening).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.CLOSING);
+      }
+    }));
+  });
+
+test("an open a client cannot attribute is sent again unattributed, and a refused one names the open", async () => {
+
+  const refusal = "This UniFi Access client cannot carry an unlock attributed to an actor.";
+  const gate = makeSetupGate({ buttons: 2, closeAction: "by_user" }, { options: ["Enable.Log.Debug"], unlockRefusal: new AccessCapabilityError(refusal) });
+
+  await gate.mqttSet("lock", "false");
+  await settle();
+
+  assert.deepEqual(gate.commands, [ { options: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, verb: "open" }, { options: { doorId: MAIN_DOOR }, verb: "open" } ]);
+  assert.deepEqual(gate.debugs, [LOG_PREFIX + "The attributed open was refused, so it is being sent unattributed: This UniFi Access client cannot carry an " +
+    "unlock attributed to an actor."]);
+  assert.deepEqual(lockPayloads(gate), ["false"], "and the open that landed starts the gate's window");
+
+  const refused = makeSetupGate({ buttons: 3, closeAction: "by_user" }, { reject: ["open"] });
+
+  await refused.mqttSet("lock", "false");
+  await settle();
+
+  assert.deepEqual(refused.errors, [LOG_PREFIX + "Unable to open the gate: The controller refused this command."]);
+  assert.deepEqual(lockPayloads(refused), [], "and a refused open starts no window");
+});
+
 test("a garage door opener on a door hub closes with the momentary pulse, on a credentialed client and a token-only one alike", async () => {
 
   /* The pulse is the library's plain unlock, naming no door for hardware that drives one and asking for no lock rule of any kind, so what it carries beyond the
@@ -2898,7 +3127,7 @@ test("a refused close puts a gate's opener back and leaves the lock state and th
   assert.deepEqual(lockPayloads(gate), ["false"], "a refused close announces nothing");
 
   // And the relock the unlock armed is still pending, because only a close that succeeded has anything to cancel.
-  gate.clock.advance(RELOCK_DELAY_MS - REVERT_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS - REVERT_DELAY_MS);
   assert.equal(trigger.getCharacteristic(Characteristic.On).value, false, "the pending relock still runs its course");
 
   // The window ends on the relock instead, which is the announcement the refused close did not get to make.
@@ -2937,12 +3166,12 @@ test("a door hub's lock accessory still refuses a manual relock at the default s
     "Set a lock delay interval for this door to relock it from HomeKit.")), "the refusal says why the door cannot be relocked");
 });
 
-test("a UA Gate's lock accessory closes the gate, reads secured afterward, and cancels the relock it no longer needs", async () => {
+test("a UA Gate's lock accessory closes the gate and reads secured afterward, whatever lock Access then streams for the gate", async () => {
 
   const gate = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
   const tile = lockService(gate);
 
-  // Unlock first: that is what arms the relock this close has to cancel, and what makes the relock below a genuine state change.
+  // Unlock first: that is what opens the window this close has to end, and what makes the lock below a genuine state change.
   await writeLock(tile, Characteristic.LockTargetState.UNSECURED);
   await writeLock(tile, Characteristic.LockTargetState.SECURED);
 
@@ -2950,15 +3179,16 @@ test("a UA Gate's lock accessory closes the gate, reads secured afterward, and c
   assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED,
     "a gate the controller closed reads secured rather than snapping back to unlocked");
 
-  /* The controller then reports the gate unlocked again. A relock that had survived the close would fire on top of that report and lock the tile behind the
-   * controller's own reading, which is what makes this the observable half of the cancellation.
+  /* Access then streams the gate unlocked, which for the vehicle gate is its operator's relays rather than its lock, so the tile stays where the close left it. A
+   * gate reading that stream would read unlocked here, and the relock the close cancelled has nothing left to announce once the travel time has run.
    */
   deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
 
-  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED);
-  gate.clock.advance(RELOCK_DELAY_MS);
-  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED, "no relock is left pending after a close");
-
+  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+  gate.clock.advance(GATE_TRAVEL_MS);
+  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+  assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
+  assert.equal(lineCount(gate, "Gate locked."), 1, "the close announced the end of the window, and nothing announced it again");
 });
 
 test("a UA Gate's MQTT lock topic closes the gate and then answers locked", async () => {
@@ -2977,34 +3207,38 @@ test("a UA Gate's MQTT lock topic closes the gate and then answers locked", asyn
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
 });
 
-test("a UA Gate's pedestrian door relocks through the close command, on its MQTT lock topic and on its lock automation trigger", async () => {
+test("a UA Gate's pedestrian door locks and unlocks as an ordinary door on its own handle, and never through the close command", async () => {
 
-  const door = makePedestrianDoor({ options: ["Enable.Hub.Lock.Trigger"] });
+  // On the default settings its unlock is the plain momentary unlock, naming no door because the door's own handle addresses it.
+  const door = makePedestrianDoor();
 
   await door.mqttSet("lock", "false");
   await settle();
-  await door.mqttSet("lock", "true");
-  await settle();
 
-  // The door is named explicitly on both verbs, as every gate command names its own door.
-  assert.deepEqual(door.commands, [ { options: { actor: UNLOCK_ACTOR, doorId: MAIN_DOOR }, verb: "unlock" }, { options: { doorId: MAIN_DOOR }, verb: "close" } ]);
-  assert.equal(await door.mqttGet("lock"), "true");
-  assert.deepEqual(lockPayloads(door), [ "false", "true" ], "the door's own topic carried the whole window");
+  assert.deepEqual(door.commands, [{ options: { actor: UNLOCK_ACTOR }, verb: "unlock" }]);
 
-  /* The close ended the window and said so, and the relock it cancelled would say the same thing again if it had survived. Counting the sentence rather than
-   * looking for its absence is what tells the close's own announcement from a relock firing on top of it. The pedestrian door calls itself the door.
-   */
-  door.clock.advance(RELOCK_DELAY_MS);
-  assert.equal(lineCount(door, "Door locked."), 1, "the close cancelled the door's pending relock");
+  // No window of the plugin's own opens: the door's lock moves when Access reports it, and no relock of ours ends it.
+  assert.deepEqual(lockPayloads(door), [], "an accepted unlock moves the door's lock nowhere until Access reports it");
 
-  // And the automation trigger reaches the same verb with the same door.
-  await triggerSet(switchService(door, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On), false);
+  deliverDoorState(door, { dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
+  door.clock.advance(GATE_TRAVEL_MS);
 
-  assert.deepEqual(door.commands.map(command => command.verb), [ "unlock", "close", "close" ]);
+  assert.deepEqual(lockPayloads(door), ["false"], "the door stands unlocked until Access reports it locked");
 
-  // That third close ended nothing: the door was already secured, so it added no payload and said nothing a second time.
+  deliverDoorState(door, { dps: "close", location_id: MAIN_DOOR, lock: "locked" });
+
   assert.deepEqual(lockPayloads(door), [ "false", "true" ]);
-  assert.equal(lineCount(door, "Door locked."), 1);
+  assert.equal(lineCount(door, "Door locked."), 1, "the pedestrian door calls itself the door");
+
+  // With a lock delay configured, locking from the topic and from the automation trigger is the reset rule on the door's own handle, and never a close.
+  const held = makePedestrianDoor({ options: [ "Enable.Hub.Lock.Trigger", "Enable.Hub.LockDelayInterval." + HUB_SERIAL + "-PORT2.5" ] });
+
+  await held.mqttSet("lock", "true");
+  await settle();
+  await triggerSet(switchService(held, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On), false);
+
+  assert.deepEqual(held.commands, [ { options: undefined, rule: { type: "reset" }, verb: "setLockRule" },
+    { options: undefined, rule: { type: "reset" }, verb: "setLockRule" } ]);
 });
 
 test("a UA Gate's own lock automation trigger closes the gate", async () => {
@@ -3080,7 +3314,7 @@ test("an unlock a client cannot attribute is sent again unattributed, and opens 
   assert.deepEqual(gate.debugs, [noted], "the fallback speaks once, at debug, and nothing louder is said beside it");
 
   // And the window still ends on the gate's own timer, which is the rest of the unlock behaving as it always has.
-  gate.clock.advance(RELOCK_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.equal(trigger.getCharacteristic(Characteristic.On).value, false);
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
@@ -3118,16 +3352,38 @@ test("a gate unlocked from HomeKit announces the window it opened, and the reloc
   assert.deepEqual(lockPayloads(gate), ["false"]);
   assert.equal(lineCount(gate, "Gate unlocked."), 1);
 
-  gate.clock.advance(RELOCK_DELAY_MS);
+  // The window stands for the gate's whole default travel time, so a gate still swinging shut reads unlocked until the last of it.
+  gate.clock.advance(GATE_TRAVEL_MS - 1);
+
+  assert.deepEqual(lockPayloads(gate), ["false"]);
+
+  gate.clock.advance(1);
 
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
   assert.equal(lineCount(gate, "Gate locked."), 1);
 
   // A second full delay finds nothing armed: a window ends once, and the relock that ended this one did not re-arm on its way out.
-  gate.clock.advance(RELOCK_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
   assert.equal(lineCount(gate, "Gate locked."), 1);
+});
+
+test("a configured travel time sets how long a vehicle gate shown as a lock stays unlocked", async () => {
+
+  const gate = makeGate({ options: [ "Enable.Hub.Door.Service=Lock", "Enable.Hub.Door.TransitionDuration." + HUB_SERIAL + "-PORT1.30" ] });
+  const tile = lockService(gate);
+
+  await writeLock(tile, Characteristic.LockTargetState.UNSECURED);
+  gate.clock.advance(29999);
+
+  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.UNSECURED,
+    "the configured travel time outlasts the default");
+
+  gate.clock.advance(1);
+
+  assert.equal(tile.getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
+  assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
 });
 
 test("a close inside the window ends it once, and the relock it cancelled adds nothing behind it", async () => {
@@ -3144,13 +3400,13 @@ test("a close inside the window ends it once, and the relock it cancelled adds n
   assert.equal(lineCount(gate, "Gate locked."), 1);
 
   // A relock the close failed to cancel would announce the same ending a second time.
-  gate.clock.advance(RELOCK_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
   assert.equal(lineCount(gate, "Gate locked."), 1);
 });
 
-test("a remote unlock opens the same window a command of ours does, on either door of a gate", () => {
+test("a remote unlock opens the vehicle gate's window as a command of ours does, and on the pedestrian door it is one more reported reading", () => {
 
   const gate = makeGate();
 
@@ -3166,12 +3422,14 @@ test("a remote unlock opens the same window a command of ours does, on either do
   assert.deepEqual(lockPayloads(gate), [ "false", "false" ]);
   assert.equal(lineCount(gate, "Gate unlocked."), 2);
 
-  gate.clock.advance(RELOCK_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.deepEqual(lockPayloads(gate), [ "false", "false", "true" ]);
   assert.equal(lineCount(gate, "Gate locked."), 1, "the replaced timer left exactly one relock to fire");
 
-  // The pedestrian door, an accessory of its own, runs the whole window on its own topic and calls itself the door, ending on the relock nobody cancelled.
+  /* The pedestrian door, an accessory of its own, is a door like any other: the unlock is one more reported reading on its own topic under its own name, with no
+   * window of the plugin's own behind it, so the door stands unlocked until Access reports it locked.
+   */
   const door = makePedestrianDoor();
 
   door.emit(ACCESS_REMOTE_UNLOCK_EVENT, { event: ACCESS_REMOTE_UNLOCK_EVENT, event_object_id: MAIN_DOOR });
@@ -3179,7 +3437,11 @@ test("a remote unlock opens the same window a command of ours does, on either do
   assert.deepEqual(lockPayloads(door), ["false"]);
   assert.equal(lineCount(door, "Door unlocked."), 1);
 
-  door.clock.advance(RELOCK_DELAY_MS);
+  door.clock.advance(GATE_TRAVEL_MS);
+
+  assert.deepEqual(lockPayloads(door), ["false"], "no relock of the plugin's own ends it");
+
+  deliverDoorState(door, { dps: "close", location_id: MAIN_DOOR, lock: "locked" });
 
   assert.deepEqual(lockPayloads(door), [ "false", "true" ]);
   assert.equal(lineCount(door, "Door locked."), 1);
@@ -3375,49 +3637,48 @@ test("a gate whose door goes mid-travel says nothing about the halt without debu
   assert.equal(warnCount(gate, "Unable to halt the gate. The controller reports no door for it."), 0);
 });
 
-test("a gate the controller reports locked retires the relock our own unlock armed", async () => {
+test("a vehicle gate's window runs its whole travel time through a lock the stream reports for the gate, and ends on its own relock", async () => {
 
   const gate = makeGate();
 
   await gate.mqttSet("lock", "false");
   await settle();
 
-  // The rail's own report of the gate secured, which settles the door and announces it in the same voice the window speaks in.
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "locked" });
-
-  assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
-  assert.equal(lineCount(gate, "Gate locked."), 1, "the rail announces the closing in the gate's own voice");
-
-  /* A relock has nothing left to do once the controller has reported the door secured. Left armed it would fire here and announce a closing of its own on top of
-   * the controller's fresher reading, which is a state the door had already left.
+  /* The lock Access streams for the vehicle gate reads the gate operator's relays, which settle long before the gate has swung shut, so neither a locked reading
+   * nor an unlocked one inside the window moves the gate's lock: the window the unlock opened is the gate's lock state until its relock ends it.
    */
-  gate.clock.advance(RELOCK_DELAY_MS);
+  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "locked" });
+  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
+
+  assert.deepEqual(lockPayloads(gate), ["false"], "a streamed lock moves the gate's lock nowhere");
+  assert.equal(lineCount(gate, "Gate locked."), 0);
+
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
-  assert.equal(lineCount(gate, "Gate locked."), 1, "and the retired relock announced nothing on top of it");
+  assert.equal(lineCount(gate, "Gate locked."), 1, "the relock is the window's one ending");
+  assert.equal(lineCount(gate, "Gate unlocked."), 1, "and the window's own opening its one beginning");
 });
 
-test("a rail-reported lock and re-unlock inside the window leave no stale relock to announce over them", async () => {
+test("a vehicle gate at rest reads locked through every lock the stream reports for it, however it is presented", () => {
 
-  const gate = makeGate();
+  for(const presentation of [ "GarageDoorOpener", "Lock" ]) {
 
-  await gate.mqttSet("lock", "false");
-  await settle();
+    const gate = makeGate({ options: [ "Enable.Hub.Door.Service=" + presentation, "Enable.Hub.Lock.Trigger" ] });
 
-  /* The controller's own reading outranks the window we model. A relock still pending when the rail reports the door locked has nothing left to do, and left
-   * armed it fires against whatever the door has become by the time it expires. The reports below are what tell the retirement from its absence: with
-   * the door reported unlocked again, a surviving relock would both flip the state and speak over the controller's fresher truth.
-   */
-  deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "locked" });
-  deliverDoorState(gate, { dps: "open", location_id: MAIN_DOOR, lock: "unlocked" });
+    deliverDoorState(gate, { dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
 
-  gate.clock.advance(RELOCK_DELAY_MS);
+    assert.deepEqual(lockPayloads(gate), [], "a streamed unlock publishes nothing for the gate: " + presentation);
+    assert.deepEqual(gate.lines, [], "and announces nothing: " + presentation);
+    assert.equal(switchService(gate, AccessReservedNames.SWITCH_LOCK_TRIGGER).getCharacteristic(Characteristic.On).value, false,
+      "the lock trigger mirrors the secured gate: " + presentation);
+  }
 
-  // A relock the rail's report failed to retire would fire here and announce a close over the controller's fresher reading, so the payloads and the count below
-  // prove none did.
-  assert.deepEqual(lockPayloads(gate), [ "false", "true", "false" ]);
-  assert.equal(lineCount(gate, "Gate locked."), 1, "the rail's own report of the closing is the only one anyone read");
-  assert.equal(lineCount(gate, "Gate unlocked."), 2, "the window's own opening and the rail's re-unlock, each announced once");
+  const tiled = makeGate({ options: ["Enable.Hub.Door.Service=Lock"] });
+
+  deliverDoorState(tiled, { dps: "close", location_id: MAIN_DOOR, lock: "unlocked" });
+
+  assert.equal(lockService(tiled).getCharacteristic(Characteristic.LockCurrentState).value, Characteristic.LockCurrentState.SECURED);
 });
 
 test("a hub inside its removal window refreshes nothing and throws nothing at the delivery", () => {
@@ -3545,7 +3806,7 @@ test("the lock logging preference silences a door's lock lines and never its top
 
   await gate.mqttSet("lock", "false");
   await settle();
-  gate.clock.advance(RELOCK_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.deepEqual(lockPayloads(gate), [ "false", "true" ]);
   assert.deepEqual(gate.lines.filter(line => line.endsWith(" locked.") || line.endsWith(" unlocked.")), []);
@@ -3565,7 +3826,7 @@ test("an unlock the controller refuses says so and opens no window at all", asyn
   assert.deepEqual(lockPayloads(gate), []);
   assert.equal(lineCount(gate, "Gate unlocked."), 0);
 
-  gate.clock.advance(RELOCK_DELAY_MS);
+  gate.clock.advance(GATE_TRAVEL_MS);
 
   assert.deepEqual(lockPayloads(gate), []);
 });
@@ -4048,7 +4309,7 @@ test("a halted door whose sensor says nothing new still comes to rest on its own
   assert.equal(openerService(halted).getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPEN);
 });
 
-test("a door with no travel time to model renders instantly, and a UA Gate falls back to the window its hardware is given", async () => {
+test("a door with no travel time to model renders instantly, and a UA Gate's vehicle gate falls back to the default travel time", async () => {
 
   const opener = makeOpener();
   const service = openerService(opener);
@@ -4074,7 +4335,7 @@ test("a door with no travel time to model renders instantly, and a UA Gate falls
   gate.clock.advance(GATE_TRAVEL_MS - 1);
 
   assert.equal(gateService.getCharacteristic(Characteristic.CurrentDoorState).value, Characteristic.CurrentDoorState.OPENING,
-    "an unconfigured gate travels for the window that hardware is given");
+    "an unconfigured gate travels for the default travel time");
 
   gate.clock.advance(1);
 
@@ -4512,6 +4773,37 @@ test("a UA Gate announces its door presentation and its lock triggers once at ad
 
       assert.equal(said(sentence), 1, "and a device update does not announce it again: " + sentence);
     }
+  }
+});
+
+test("the lock delay's startup line is said for a hub's door presented as a lock, and never for a vehicle gate, a garage door opener or a reader", () => {
+
+  const defaultLine = LOG_PREFIX + "The door lock relay will lock five seconds after unlocking in HomeKit.";
+  const said = (harness: HubHarness): string[] => [ ...harness.lines, ...harness.debugs ].filter(line => line.includes("The door lock relay will"));
+  const held = (serial: string): string => "Enable.Hub.LockDelayInterval." + serial + ".5";
+
+  // A door hub presented as a lock says its default at debug level, and a configured interval at its normal level, as a deviation from that default.
+  assert.deepEqual(said(makeHub({ keepAdoptionLines: true, options: ["Enable.Log.Debug"] })), [defaultLine]);
+  assert.deepEqual(said(makeHub({ keepAdoptionLines: true, options: [held(HUB_SERIAL)] })),
+    [LOG_PREFIX + "The door lock relay will remain unlocked for 5 minutes after unlocking in HomeKit."]);
+
+  // The gate's pedestrian door is a door like any other.
+  assert.deepEqual(said(makePedestrianDoor({ keepAdoptionLines: true, options: ["Enable.Log.Debug"] })), [defaultLine]);
+
+  /* The vehicle gate relocks when the plugin's own window ends however it is presented, a garage door opener pulses its relay whatever the delay, and a reader
+   * drives no door, so none of them says the line at any level, an interval configured for it included.
+   */
+  const silent = [
+
+    makeGate({ keepAdoptionLines: true, options: [ "Enable.Log.Debug", "Enable.Hub.Door.Service=Lock", held(HUB_SERIAL + "-PORT1") ] }),
+    makeGate({ keepAdoptionLines: true, options: [ "Enable.Log.Debug", held(HUB_SERIAL + "-PORT1") ] }),
+    makeOpener({ keepAdoptionLines: true, options: [ "Enable.Log.Debug", held(HUB_SERIAL) ] }),
+    makeHub({ keepAdoptionLines: true, options: [ "Enable.Log.Debug", held(HUB_SERIAL) ], record: testHub({ capabilities: ["is_reader"] }) })
+  ];
+
+  for(const harness of silent) {
+
+    assert.deepEqual(said(harness), []);
   }
 });
 

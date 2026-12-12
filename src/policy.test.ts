@@ -16,11 +16,11 @@ import type { ConnectFailure, MembershipEntry } from "./policy.ts";
 import { ROOT_ID, configRows, doorsTopology, gatePort, gatePorts, hubRecord, readerRecord } from "./testing.helpers.ts";
 import { accessMethodChoices, accessMethods, accessoryOwnership, accessoryStranded, canTransition, composeConnectIdentity, computeStableSince, connectFailureReading,
   createConnectRetryPolicy, createMembershipSelector, describeUnlock, deviceDisplayName, deviceHasCapability, deviceModel, deviceName, deviceRecord, deviceSerial,
-  doorGuardChoices, doorServiceChoices, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction, dpsSensorEligible, hasDpsEvidence,
+  doorGuardChoices, doorRole, doorServiceChoices, doorbellOutcome, doorbellReaderId, doorbellRingAllowed, doorbellTriggerAction, dpsSensorEligible, hasDpsEvidence,
   hubSensorChoices, hubSensorModels, isManagedRecord, isStabilityWindowElapsed, isSupportedAccessDevice, isVehicleGate, lockCommandRule, logEventChoices,
   membershipRecords, membershipVerdict, multiDoorPort, officialDeviceModel, orphanedWebhookRegistrations, projectedRecords, reclaimFenceOpen, recordAvailable,
-  recordByIdentity, recordByMac, resolveDoorService, resolveWebhookPort, serialForm, unlockAttribution, webhookDeliveryFresh, webhookEndpointPath, webhookEndpointUrl,
-  webhookRegistrationPlan, webhookRegistrations, webhookSignatureHeader } from "./policy.ts";
+  recordByIdentity, recordByMac, resolveDoorService, resolveWebhookPort, serialForm, unlockAttribution, unlockGranted,
+  webhookDeliveryFresh, webhookEndpointPath, webhookEndpointUrl, webhookRegistrationPlan, webhookRegistrations, webhookSignatureHeader } from "./policy.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -412,6 +412,10 @@ test("every door of a multi-door hub is identified by its hub and its port and t
   // The vehicle gate is the door on port 1, whole or split, and nothing else is.
   assert.deepEqual([...membershipRecords(store.snapshot())].filter(device => isVehicleGate(device)).map(device => device.unique_id), [ "drive", "ext-port1" ]);
   assert.equal(multiDoorPort(hubRecord({ device_type: "UAH" })), undefined, "a single-door hub stands for no port");
+
+  // The role the settings page scopes options by is the same reading as a value: the vehicle gate for those doors, and a door for every other one.
+  assert.deepEqual([...membershipRecords(store.snapshot())].filter(device => doorRole(device) === "vehicleGate").map(device => device.unique_id),
+    [ "drive", "ext-port1" ]);
 
   // A connection reaching the official API alone carries no port bindings: single-door hardware keeps the serial it carries with a topology, and a multi-door hub is
   // left out, even placed at a door.
@@ -844,6 +848,26 @@ test("a Door Mini's position flows from its topology seed and is corrected by a 
   // The lock comes from the same report. The location update is the realtime carrier of the lock between topology refreshes, so a report that dropped it would
   // leave the lock at its last seeded reading until the next refresh.
   assert.equal(flipped.lock, "unlocked");
+});
+
+test("doorRole answers the vehicle gate for a UA Gate's port 1 door, whole or split, and a door for every other record, a token-only gate included", () => {
+
+  // The vehicle gate is port 1 of a UA Gate, whether the record is the gate's own while it drives that one door or a door split out of a gate driving both.
+  const vehicle = [ hubRecord({ device_type: "UGT", extensions: [gatePort({ doorId: "door1", port: "port1" })] }),
+    hubRecord({ device_type: "UGT", source_id: "port1" }) ];
+
+  // Every other door is a door: the gate's pedestrian door whole or split, and the doors of every other model, a port 1 door of another multi-door hub among them.
+  const doors = [ hubRecord({ device_type: "UGT", extensions: [gatePort({ doorId: "door2", port: "port2" })] }), hubRecord({ device_type: "UGT", source_id: "port2" }),
+    hubRecord({ device_type: "UAH" }), hubRecord({ device_type: "URET", source_id: "port1" }), hubRecord({ device_type: "UAH-Ent", source_id: "port1" }) ];
+
+  assert.deepEqual(vehicle.map(device => doorRole(device)), [ "vehicleGate", "vehicleGate" ]);
+  assert.deepEqual(doors.map(device => doorRole(device)), [ "door", "door", "door", "door", "door" ]);
+
+  // The role is the vehicle gate predicate answered as a value, so the two never disagree about a record.
+  assert.ok([ ...vehicle, ...doors ].every(device => (doorRole(device) === "vehicleGate") === isVehicleGate(device)));
+
+  // A record the official API answers alone carries no port bindings, so a UA Gate on the token-only rows the settings server builds reads as a door.
+  assert.equal(doorRole(coreRecord({ device_type: "UGT" })), "door");
 });
 
 test("lockCommandRule maps every configured interval onto the verb that expresses it", () => {
@@ -1648,6 +1672,12 @@ test("describeUnlock says who opened a door and how, and drops cleanly to what i
 
   assert.equal(describeUnlock({ attribution: { actor: null, actorType: null, method: "PIN", policy: null, reader: null, result: "Access Denied", time: "t" },
     door: "Side Door" }), "Side Door unlock refused (PIN).");
+});
+
+test("unlockGranted answers whether a delivery reports the door opened rather than an attempt the controller refused", () => {
+
+  assert.equal(unlockGranted(unlockAttribution(unlockDelivery())), true);
+  assert.equal(unlockGranted({ ...unlockAttribution(unlockDelivery()), result: "Access Denied" }), false);
 });
 
 test("doorbellOutcome reads the library's own glosses and still says something honest about a code it has none for", () => {

@@ -15,14 +15,15 @@
  * namer at the row's serialNumber, the decorated serial the live page addresses a row by, over rows shaped as the UI server answers them, the name it composed
  * beside the controller's own.
  */
-import type { AccessConfig, AccessConfigPatch, AccessControllerConfig } from "./access-config.ts";
+import type { AccessConfig, AccessConfigPatch, AccessControllerConfig, AccessDeviceRow } from "./access-config.ts";
+import type { AccessControllerOptions, AccessFeatureCategory, AccessFeatureOption, AccessOptionMeta } from "../options.ts";
 import { CONNECTION_FAILURE_HEADLINE, CONTROLLER_KEYS, CONTROLLER_LISTED_WARNING, SERVER_FAILURE_GUIDANCE, SERVER_FAILURE_HEADLINE, classifyProbeResponse,
-  deviceListResult, hasValidIdentity, makeAccessConfig, makeControllerList, readProbeRejection, staleSelectionVerdict } from "./access-config.ts";
+  deviceListResult, hasValidIdentity, makeAccessConfig, makeControllerList, readProbeRejection, staleSelectionVerdict, validOption,
+  validOptionCategory } from "./access-config.ts";
 import { FeatureOptions, addressListedElsewhere, addressListingForm, buildCatalogIndex, displayedName, enumerateScopeEntries, mqttConnectionSettings,
   normalizeConfiguredOptions, scopeSafeId } from "homebridge-plugin-utils";
 import { featureOptionCategories, featureOptions } from "../options.ts";
 import { ACCESS_MQTT_TOPIC } from "../settings.ts";
-import type { AccessControllerOptions } from "../options.ts";
 import assert from "node:assert/strict";
 import { composeConnectIdentity } from "../policy.ts";
 import test from "node:test";
@@ -1273,4 +1274,76 @@ test("a custom name is read back through the engine at the row's own serialNumbe
 
   assert.equal(namer(hubRow), "Front Door", "neither entry names this row");
   assert.equal(namer({ ...hubRow, serialNumber: SIBLING_DEVICE_MAC }), "Porch", "and the other device's row is named by its own entry");
+});
+
+/* A device row as the UI server answers it for one door of a UA Gate, which the option filters read by its capabilities, its hardware model and the role its door
+ * plays, with whatever an arm varies layered over it.
+ *
+ * @param overrides - The members an arm varies.
+ *
+ * @returns The row.
+ */
+function scopedRow(overrides: Partial<AccessDeviceRow> = {}): AccessDeviceRow {
+
+  return { capabilities: ["is_hub"], doorRole: "door", hardwareModel: "UA Gate", serialNumber: DEVICE_MAC, ...overrides };
+}
+
+// The served catalog's own entry for an option, so an arm reads the scope the plugin publishes rather than a restatement of it.
+function catalogOption(category: string, name: string): AccessFeatureOption {
+
+  const entry = featureOptions[category]?.find(option => option.name === name);
+
+  assert.ok(entry, category + "." + name + " should be a catalog entry");
+
+  return entry;
+}
+
+test("the page offers the lock delay on every door but a UA Gate's vehicle gate, and every option at the global and controller levels", () => {
+
+  const lockDelay = catalogOption("Hub", "LockDelayInterval");
+
+  assert.equal(validOption(scopedRow(), lockDelay), true, "the pedestrian door, a door like any other, is offered the lock delay");
+  assert.equal(validOption(scopedRow({ doorRole: "vehicleGate" }), lockDelay), false, "and the vehicle gate is not");
+  assert.equal(validOption(scopedRow({ doorRole: undefined, hardwareModel: "UA Hub" }), lockDelay), true, "a row carrying no role passes a role scope");
+
+  // Every option shows where no device is in view and on the controller's own row, because an entry set at the global or controller level applies to every device
+  // beneath it.
+  assert.equal(validOption(undefined, lockDelay), true);
+  // eslint-disable-next-line camelcase
+  assert.equal(validOption(scopedRow({ display_model: "controller", doorRole: "vehicleGate" }), lockDelay), true);
+});
+
+test("the page filters options and categories by one rule over capability, hardware model and door role", () => {
+
+  const gate = scopedRow({ doorRole: "vehicleGate" });
+  const reader = scopedRow({ capabilities: ["is_reader"], doorRole: undefined, hardwareModel: "UA G2 Pro" });
+  const scopes: { gateShown: boolean; meta: AccessOptionMeta | undefined; readerShown: boolean }[] = [
+
+    { gateShown: true, meta: undefined, readerShown: true },
+    { gateShown: true, meta: { hasCapability: ["is_hub"] }, readerShown: false },
+    { gateShown: true, meta: { modelKey: ["UA Gate"] }, readerShown: false },
+    { gateShown: false, meta: { modelKey: ["UA Hub"] }, readerShown: false },
+    { gateShown: true, meta: { modelKey: ["all"] }, readerShown: true },
+    { gateShown: false, meta: { doorRole: ["door"] }, readerShown: true },
+    { gateShown: true, meta: { doorRole: ["vehicleGate"] }, readerShown: true }
+  ];
+
+  // An option and a category declaring the same scope are filtered alike, since an option and a category carry the same meta.
+  for(const { gateShown, meta, readerShown } of scopes) {
+
+    const option: AccessFeatureOption = { default: true, description: "", meta, name: "Probe" };
+    const category: AccessFeatureCategory = { description: "", meta, name: "Probe" };
+
+    assert.deepEqual([ validOption(gate, option), validOptionCategory(gate, category) ], [ gateShown, gateShown ], JSON.stringify(meta) + " on the vehicle gate");
+    assert.deepEqual([ validOption(reader, option), validOptionCategory(reader, category) ], [ readerShown, readerShown ], JSON.stringify(meta) + " on a reader");
+  }
+
+  // A row carrying no capability list passes no capability scope rather than throwing, and the served Hub category is the vehicle gate's and no reader's.
+  assert.equal(validOption(scopedRow({ capabilities: undefined }), { default: true, description: "", meta: { hasCapability: ["is_hub"] }, name: "Probe" }), false);
+
+  const hubCategory = featureOptionCategories.find(entry => entry.name === "Hub");
+
+  assert.ok(hubCategory);
+  assert.equal(validOptionCategory(gate, hubCategory), true);
+  assert.equal(validOptionCategory(reader, hubCategory), false);
 });

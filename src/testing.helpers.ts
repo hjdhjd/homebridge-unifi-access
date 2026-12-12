@@ -279,17 +279,24 @@ export const GATE_OPERATOR_RELAY = "output_oper1_relay";
  * Build one of a UA Gate's port-to-door bindings in the shape a captured gate record carries it: the port as the extension's source, the door it serves as its target,
  * and the port's relay as a configuration row. A delivery that carried no relay data has no configuration rows at all, so an arm leaving the relay key off reads as one.
  *
+ * A gate's button setup lives in configuration rows of the same port, which no capture carries, so a setup is written as rows under the names the controller's own
+ * device definition reads: what closes the gate, whether its driveway is single or double, and how many buttons drive it. The button count is written as given, so an
+ * arm can hand it a value of any type the wire allows.
+ *
  * @param options - deviceId: the device the binding is addressed to, defaulting to the identity the shared hub record carries; doorId: the door the port is bound to;
- *                  name: what the controller wrote beside the binding; port: the port it belongs to; relayKey: the key of the port's relay. An arm leaving the name or
- *                  the port off gets a binding carrying none.
+ *                  name: what the controller wrote beside the binding; port: the port it belongs to; relayKey: the key of the port's relay; setup: the gate's button
+ *                  setup rows, each written only where the arm names it. An arm leaving the name or the port off gets a binding carrying none.
  *
  * @returns The extension.
  */
-export function gatePort({ deviceId = "device1", doorId, name, port, relayKey }: { deviceId?: string; doorId: string; name?: string; port?: string;
-  relayKey?: string; }): Record<string, unknown> {
+export function gatePort({ deviceId = "device1", doorId, name, port, relayKey, setup = {} }: { deviceId?: string; doorId: string; name?: string; port?: string;
+  relayKey?: string; setup?: { buttons?: number | string; closeAction?: string; driveway?: string }; }): Record<string, unknown> {
 
-  return { device_id: deviceId, extension_name: "port_setting", ...((port !== undefined) && { source_id: port }),
-    ...((relayKey !== undefined) && { target_config: [{ config_key: "relay_key", config_tag: "device_info", config_value: relayKey }] }),
+  const rows = [ ...((relayKey !== undefined) ? [{ config_key: "relay_key", config_tag: "device_info", config_value: relayKey }] : []),
+    ...Object.entries({ driveway: setup.driveway, gate_close_action: setup.closeAction, manually_action_button_number: setup.buttons })
+      .filter(([ , value ]) => value !== undefined).map(([ key, value ]) => ({ config_key: key, config_tag: "device_setting", config_value: value })) ];
+
+  return { device_id: deviceId, extension_name: "port_setting", ...((port !== undefined) && { source_id: port }), ...((rows.length > 0) && { target_config: rows }),
     ...((name !== undefined) && { target_name: name }), target_type: "door", target_value: doorId, unique_id: "ext-" + (port ?? doorId) };
 }
 

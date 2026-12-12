@@ -2,8 +2,10 @@
  *
  * access-config.ts: Pure interpreters over the injected Access platform configuration.
  */
+import type { AccessFeatureCategory, AccessFeatureOption, AccessOptionMeta } from "../options.ts";
 import type { CatalogIndex, FeatureCategoryEntry, FeatureOptionEntry, FeatureOptions, addressListedElsewhere, addressListingForm, displayedName,
   enumerateScopeEntries, scopeSafeId } from "homebridge-plugin-utils";
+import type { AccessDoorRole } from "../policy.ts";
 
 /* The single home for our plugin-config shape. Every function here is pure - no I/O, no global reach - and reads the primary platform-config entry the webUI
  * framework injects into our hooks or what the UI server's probe answered. The framework owns reading and writing the persisted config through its session; this
@@ -122,12 +124,24 @@ export interface AccessConfigPatch {
 }
 
 /**
- * One device row of the UI server's answer, as the page names it. Every other field a row carries is the controller's record or the page's own processing, which
- * the namer reads nothing of.
+ * One device row of the UI server's answer, as the page names and scopes it. Every other field a row carries is the controller's record or the page's own
+ * processing, which neither the namer nor the option filters read.
  */
 export interface AccessDeviceRow {
 
   [key: string]: unknown;
+
+  /** The capability flags the controller reports for the device, which an option's capability scope is read against. */
+  capabilities?: readonly string[];
+
+  /** The display model, which reads "controller" on the controller's own row. */
+  display_model?: string;
+
+  /** The role the UI server stamps on a hub's row, absent on every other row. */
+  doorRole?: AccessDoorRole;
+
+  /** The hardware model the UI server stamps on a device's row, which an option's model scope is read against. */
+  hardwareModel?: string;
 
   /** The name the UI server composed for the device as HomeKit names its accessory with no custom name applied, absent on the controller's own row. */
   homeKitName?: string;
@@ -437,6 +451,55 @@ export const deviceListResult = (verdict: AccessProbeVerdict): AccessDeviceListR
 
   return result;
 };
+
+/* Whether a device row passes the scope an option or a category declares, the one rule the option filter and the category filter below share, since an option
+ * and a category carry the same meta. Everything shows at the global and controller level, because an entry set at the global or controller level applies to
+ * every device beneath it that sets none of its own; only a device's own view is filtered to what that device can use. A row passes a capability scope when it
+ * carries one of the capabilities named, a model scope when the scope names its hardware model or every model, and a door role scope when the scope names its
+ * role or the row carries no role, as a reader's row does. Every read of the metadata channel is guarded at each step: the channel and each of its members are
+ * optional, so an entry that declares no scope at all reaches these tests as a chain of absent values rather than a throw.
+ */
+const scopeAdmits = (device: AccessDeviceRow | undefined, meta: AccessOptionMeta | undefined): boolean => {
+
+  if(!device || (device.display_model === "controller")) {
+
+    return true;
+  }
+
+  const { capabilities, doorRole, hardwareModel } = device;
+
+  if(meta?.hasCapability && (!capabilities || !meta.hasCapability.some(flag => capabilities.includes(flag)))) {
+
+    return false;
+  }
+
+  if(meta?.modelKey && !meta.modelKey.some(model => [ "all", hardwareModel ].includes(model))) {
+
+    return false;
+  }
+
+  return !meta?.doorRole || (doorRole === undefined) || meta.doorRole.includes(doorRole);
+};
+
+/**
+ * Whether the settings page shows an option for the device in view: only the options valid for its capabilities, its hardware model and its door's role.
+ *
+ * @param device - The device row in view, or `undefined` at the global level.
+ * @param option - The option entry the page is about to render.
+ *
+ * @returns `true` when the option is shown.
+ */
+export const validOption = (device: AccessDeviceRow | undefined, option: AccessFeatureOption): boolean => scopeAdmits(device, option.meta);
+
+/**
+ * Whether the settings page shows an option category for the device in view, on the same terms an option is shown.
+ *
+ * @param device   - The device row in view, or `undefined` at the global level.
+ * @param category - The category entry the page is about to render.
+ *
+ * @returns `true` when the category is shown.
+ */
+export const validOptionCategory = (device: AccessDeviceRow | undefined, category: AccessFeatureCategory): boolean => scopeAdmits(device, category.meta);
 
 /* Compose one controller item from a base item and the identity an editor is writing onto it. Every key the base holds that the identity does not write carries
  * through, which is what keeps a credential edit from discarding the item's name or a per-controller setting the migration has not retired yet. The identity writes

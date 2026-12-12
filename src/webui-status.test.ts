@@ -438,7 +438,7 @@ test("the row policy answers the tamper row all three ways", () => {
   assert.deepEqual(rowsFor(tamperHub({ "tamper_event": "false", "tampering": "off" })), [ [ "lock", "" ], [ "door", "" ], [ "tamper", "" ] ]);
 });
 
-test("the row policy labels a UA Gate's vehicle gate for the gate and reads its pedestrian door's position by that door's own sensor rule", () => {
+test("the row policy labels a UA Gate's vehicle gate for the gate with no lock row, and reads its pedestrian door by that door's own rules", () => {
 
   const store = createStateStore({});
 
@@ -453,13 +453,17 @@ test("the row policy labels a UA Gate's vehicle gate for the gate and reads its 
   const pedestrian = { ...record, source_id: "port2" };
   const open = { dps: "open", location_id: "door1", lock: "unlocked" } as const;
 
-  // The vehicle gate's position is always reported, so its door row reads the entry, under the label of what it drives.
+  /* The vehicle gate's position is always reported, so its door row reads the entry, under the label of what it drives. Access reports no lock for it, the
+   * entry's lock being its operator's relays, so it has no lock row at all rather than one disagreeing with the window HomeKit shows.
+   */
   const gateRows = composeStatusRows({ device: vehicle, entry: open, kind: "device", state });
 
-  assert.deepEqual(idValues(gateRows), [ [ "lock", "Unlocked" ], [ "door", "Open" ] ]);
-  assert.deepEqual(gateRows.map((row) => row.label), [ "Lock", "Gate" ]);
+  assert.deepEqual(idValues(gateRows), [[ "door", "Open" ]]);
+  assert.deepEqual(gateRows.map((row) => row.label), ["Gate"]);
 
-  // The pedestrian door is a door like any other: its row reads a wired sensor's position, and dashes one positively reported unwired or never established.
+  /* The pedestrian door is a door like any other: it keeps its lock row, and its door row reads a wired sensor's position and dashes one positively reported
+   * unwired or never established.
+   */
   const doorRows = composeStatusRows({ device: pedestrian, entry: open, kind: "device", state });
 
   assert.deepEqual(idValues(doorRows), [ [ "lock", "Unlocked" ], [ "door", "Open" ] ]);
@@ -1590,8 +1594,9 @@ test("each door of a UA Gate gets a view of its own, the vehicle gate's under th
 
   const gateRows = frameOf(forSerial(frames, SERIAL_ONE + "-PORT1"), 1, "snapshot").rows;
 
-  assert.deepEqual(idValues(gateRows), [ [ "lock", "Unlocked" ], [ "door", "Open" ] ]);
-  assert.deepEqual(gateRows.map((row) => row.label), [ "Lock", "Gate" ]);
+  // The vehicle gate's view carries no lock row, Access reporting no lock for it, while the pedestrian door's below keeps its own.
+  assert.deepEqual(idValues(gateRows), [[ "door", "Open" ]]);
+  assert.deepEqual(gateRows.map((row) => row.label), ["Gate"]);
 
   frames.length = 0;
   await feed.view(SERIAL_ONE + "-PORT2");

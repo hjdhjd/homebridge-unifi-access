@@ -93,6 +93,21 @@ test("a capability-gated option renders its own prose suffix", () => {
   assert.equal(describeOptionScope(entryFor("Hub", "Lock.Trigger")), undefined, "an option gated on nothing at all gets no suffix");
 });
 
+test("an option scoped by door role names the roles it leaves out in a sentence of its own, and a scope naming every role says nothing", () => {
+
+  // The lock delay applies to every door but a UA Gate's vehicle gate, which relocks on the plugin's own window.
+  assert.equal(describeOptionScope(entryFor("Hub", "LockDelayInterval")), " <BR>*Not supported on a UniFi Access Gate's vehicle gate.*");
+  assert.deepEqual(entryFor("Hub", "LockDelayInterval").meta, { doorRole: ["door"] }, "the lock delay is scoped to the door role and nothing else");
+
+  const probe = (meta: AccessFeatureOption["meta"]): string | undefined => describeOptionScope({ default: true, description: "", meta, name: "Probe" });
+
+  assert.equal(probe({ doorRole: ["vehicleGate"] }), " <BR>*Not supported on doors other than a UniFi Access Gate's vehicle gate.*");
+  assert.equal(probe({ doorRole: [ "door", "vehicleGate" ] }), undefined, "a scope naming every role leaves nothing out");
+
+  // A role scope narrows the devices a capability or model scope names, so each reads as a sentence of its own in one suffix.
+  assert.equal(probe({ doorRole: ["door"], hasCapability: ["is_hub"] }), " <BR>*Supported on UniFi Access hubs. Not supported on a UniFi Access Gate's vehicle gate.*");
+});
+
 test("a category scoped to every device type renders no scope sentence", () => {
 
   for(const name of [ "Device", "Hub", "AccessMethod", "Log" ]) {

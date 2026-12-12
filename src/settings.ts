@@ -20,8 +20,9 @@ export const ACCESS_DEVICE_REMOVAL_DELAY_MESSAGE = "%s: Delaying device removal 
 // Default delay, in minutes, before locking an unlocked door relay.
 export const ACCESS_DEVICE_UNLOCK_INTERVAL = 0;
 
-// Default travel time, in seconds, a garage door opener is given to open or close. It is the value the duration option offers when a user turns the option on
-// without saying how long their own door takes, so it is a plausible middle for a residential door rather than a measurement of any particular one.
+// Default travel time, in seconds, a door is given to open or close. It is the value the duration option offers when a user turns the option on without saying how
+// long their own door takes, and the travel and unlock window a UA Gate's vehicle gate is given when no duration is set for it, so it is a plausible middle for a
+// residential door or a gate rather than a measurement of any particular one.
 export const ACCESS_GARAGE_TRANSITION_DURATION = 15;
 
 // Default MQTT topic root for published events. A published topic is this root, the device identity, and one of the tails the MQTT catalog declares.

@@ -7,6 +7,7 @@ import { ACCESS_DEVICE_REMOVAL_DELAY_INTERVAL, ACCESS_DEVICE_UNLOCK_INTERVAL, AC
 import { ALL_CHOICES, mqttFeatureOptions } from "homebridge-plugin-utils";
 import type { FeatureCategoryEntry, FeatureOptionChoice, FeatureOptionEntry } from "homebridge-plugin-utils";
 import { accessMethodChoices, doorServiceChoices, hubSensorChoices, hubSensorModels, logEventChoices } from "./policy.ts";
+import type { AccessDoorRole } from "./policy.ts";
 
 // Plugin configuration options.
 export interface AccessOptions {
@@ -63,6 +64,8 @@ export type AccessModelKey = "UA Gate" | "UA Hub" | "UA Hub Door Mini" | "UA Ret
  * category channel carry the same properties, so one type serves both.
  *
  * choiceDomain:   The whole list a page-registered choice source draws from, offered where no device is in view to narrow it.
+ * doorRole:       The roles a hub's door can play that the option applies to, read from the role the settings server stamps on each hub's row. A row carrying no role,
+ *                 the controller's and a reader's, passes it.
  * hasCapability:  Properties in the capabilities array that must be enabled for this option to be exposed. This stays open-ended because capability flags are the
  *                 controller's own wire vocabulary, which grows with firmware...the completeness sweep in this module's test suite is what catches a typo here.
  * modelKey:       Device models the option applies to, or the sentinels described on AccessModelKey.
@@ -70,6 +73,7 @@ export type AccessModelKey = "UA Gate" | "UA Hub" | "UA Hub Door Mini" | "UA Ret
 export interface AccessOptionMeta {
 
   choiceDomain?: readonly FeatureOptionChoice[];
+  doorRole?: AccessDoorRole[];
   hasCapability?: string[];
   modelKey?: AccessModelKey[];
 }
@@ -113,7 +117,7 @@ export const featureOptions: Record<string, AccessFeatureOption[]> = {
 
     { default: true, defaultValue: ACCESS_DEVICE_REMOVAL_DELAY_INTERVAL, description: "Delay, in seconds, before removing devices that are no longer detected on the Access controller. Removal is held off until the controller has been healthy for ten minutes, and this delay then applies.", name: "DelayDeviceRemoval" },
     { default: false, description: "Publish all the realtime telemetry received from the Access controller to MQTT.", name: "Publish.Telemetry" },
-    { default: false, description: "Listen for webhook deliveries from the Access controller. Each unlock reports who unlocked the door and how, in the log and over MQTT, and each doorbell call reports how it ended in the log. Requires an API token.", name: "Webhooks" },
+    { default: false, description: "Listen for webhook deliveries from the Access controller. Each unlock reports who unlocked the door and how, in the log and over MQTT, and each doorbell call reports how it ended in the log. A badge or PIN unlock at a UA Gate's vehicle gate also shows in HomeKit as unlocked. Requires an API token.", name: "Webhooks" },
     { default: true, defaultValue: ACCESS_WEBHOOK_PORT, description: "Port the webhook listener binds to. One listener serves every controller configured in this plugin.", group: "Webhooks", name: "Webhooks.Port", scopes: ["global"] }
   ],
 
@@ -128,9 +132,9 @@ export const featureOptions: Record<string, AccessFeatureOption[]> = {
   // Hub options.
   "Hub": [
 
-    { choices: doorServiceChoices, default: true, defaultValue: "Automatic", description: "How the door is presented in HomeKit. Automatic presents a UA Gate's vehicle gate as a garage door opener and every other door as a lock; choose Lock or GarageDoorOpener to present the door that way whatever the hardware. The garage door opener is a momentary operator: opening and closing both pulse the door's relay, and the lock delay setting does not apply to it.", name: "Door.Service" },
-    { default: false, defaultValue: ACCESS_GARAGE_TRANSITION_DURATION, description: "Duration, in seconds, the door takes to open or close. When set, the garage door opener shows opening and closing while the door travels, and stopped when it is operated mid-travel. This setting applies to the garage door opener accessory and has no effect when the door is presented as a lock accessory.", name: "Door.TransitionDuration" },
-    { default: false, defaultValue: ACCESS_DEVICE_UNLOCK_INTERVAL, description: "Delay, in minutes, before locking the door lock relay once it's been unlocked by HomeKit. If set to 0, it will remain unlocked indefinitely. This setting applies to the lock accessory and has no effect when the garage door opener accessory is selected. By default, the door lock relay will lock five seconds after unlocking.", name: "LockDelayInterval" },
+    { choices: doorServiceChoices, default: true, defaultValue: "Automatic", description: "How the door is presented in HomeKit. Automatic presents a UA Gate's vehicle gate as a garage door opener and every other door as a lock; choose Lock or GarageDoorOpener to present the door that way whatever the hardware. A UA Gate's vehicle gate opens, closes and stops the way its button setup in Access does. On every other door, the garage door opener is a momentary operator: opening and closing both pulse the door's relay, and the lock delay setting does not apply to it.", name: "Door.Service" },
+    { default: false, defaultValue: ACCESS_GARAGE_TRANSITION_DURATION, description: "Duration, in seconds, the door takes to open or close. When set, the garage door opener shows opening and closing while the door travels, and stopped when it is operated mid-travel. A UA Gate's vehicle gate is given " + ACCESS_GARAGE_TRANSITION_DURATION.toString() + " seconds when this is unset, and the duration also sets how long it stays unlocked after an unlock when it is presented as a lock.", name: "Door.TransitionDuration" },
+    { default: false, defaultValue: ACCESS_DEVICE_UNLOCK_INTERVAL, description: "Delay, in minutes, before locking the door lock relay once it's been unlocked by HomeKit. If set to 0, it will remain unlocked indefinitely. This setting applies to the lock accessory and has no effect when the garage door opener accessory is selected. By default, the door lock relay will lock five seconds after unlocking.", meta: { doorRole: ["door"] }, name: "LockDelayInterval" },
     { default: false, description: "Add a switch accessory to control the door lock relay. This can be useful in automation scenarios where you want to work around HomeKit's security restrictions and trigger events when a lock or unlock event occurs. This works with both lock and garage door opener accessories.", name: "Lock.Trigger" },
     { default: true, description: "Add a doorbell accessory to handle doorbell ring events in HomeKit.", meta: { hasCapability: ["door_bell"] }, name: "Doorbell" },
     { default: false, description: "Add a switch accessory for automation scenarios that reflects doorbell ring events, and rings or cancels the doorbell through the official Access API when an API token is configured.", meta: { hasCapability: ["door_bell"] }, name: "Doorbell.Trigger" },
@@ -196,6 +200,14 @@ const capabilityMap: Record<string, string> = {
   "support_mobile_unlock": "UniFi Access readers that support mobile authentication"
 };
 
+// Human-readable expansion of each door role, as the doors an option leaving that role out is not supported on. Typing the map against the closed union is what
+// makes a new role a compile error here until its prose is written.
+const roleMap: Record<AccessDoorRole, string> = {
+
+  door: "doors other than a UniFi Access Gate's vehicle gate",
+  vehicleGate: "a UniFi Access Gate's vehicle gate"
+};
+
 // Module-scope list formatter for the category device-scope sentence. It handles "X", "X and Y", and "X, Y, and Z" uniformly.
 const lf = new Intl.ListFormat("en", { style: "long", type: "conjunction" });
 
@@ -221,10 +233,12 @@ export function describeCategoryScope(category: AccessFeatureCategory): string |
 }
 
 /**
- * Documentation hook: returns the "Supported on ..." suffix appended to an option's description cell, naming every capability or every device model the option
- * is gated on, or `undefined` when the option declares no scope worth naming. The capability gate is read first and the model list is the catch-all behind it,
- * because an option gated on both is gated on the capability in the narrower sense. Each list is read whole, so an option scoped to several models names every
- * one of them, and two flags sharing one description name it once.
+ * Documentation hook: returns the scope suffix appended to an option's description cell, naming every capability or every device model the option is gated on,
+ * and every door role it leaves out, or `undefined` when the option declares no scope worth naming. The capability gate is read first and the model list is the
+ * catch-all behind it, because an option gated on both is gated on the capability in the narrower sense. Each list is read whole, so an option scoped to several
+ * models names every one of them, and two flags sharing one description name it once. A role scope narrows the devices beneath the capability or model list
+ * to the doors playing the roles it names, so it reads as the roles left out, in a sentence of its own, and a scope naming every role leaves nothing out and
+ * says nothing.
  *
  * @param option - The option entry whose `meta` scope to describe.
  *
@@ -235,6 +249,10 @@ export function describeOptionScope(option: AccessFeatureOption): string | undef
   const capabilities = [...new Set((option.meta?.hasCapability ?? []).map(flag => capabilityMap[flag] ?? flag))];
   const models = (option.meta?.modelKey ?? []).map(key => modelMap[key]).filter(model => model.length > 0);
   const named = capabilities.length ? capabilities : models;
+  const roles = option.meta?.doorRole;
+  const excluded = roles ? (Object.keys(roleMap) as AccessDoorRole[]).filter(role => !roles.includes(role)).map(role => roleMap[role]) : [];
+  const sentences = [ ...(named.length ? ["Supported on " + lf.format(named) + "."] : []),
+    ...(excluded.length ? ["Not supported on " + lf.format(excluded) + "."] : []) ];
 
-  return named.length ? (" <BR>*Supported on " + lf.format(named) + ".*") : undefined;
+  return sentences.length ? (" <BR>*" + sentences.join(" ") + "*") : undefined;
 }

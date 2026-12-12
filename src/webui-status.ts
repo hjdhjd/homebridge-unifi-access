@@ -438,7 +438,10 @@ export function composeStatusRows(options: { capabilities: Pick<AccessCapabiliti
     return isReader(device) ? [accessMethodsRow(device)] : [];
   }
 
-  const rows: StatusRow[] = [statusRow("lock", lockRowValue(entry?.lock))];
+  /* The lock row reads the lock Access reports for the door. Access reports none for a UA Gate's vehicle gate, whose lock HomeKit shows from the plugin's own
+   * unlock window, which this process cannot see, so the vehicle gate has no lock row rather than one reading the gate operator's relays.
+   */
+  const rows: StatusRow[] = isVehicleGate(device) ? [] : [statusRow("lock", lockRowValue(entry?.lock))];
 
   /* The door row, answered through the shared eligibility statement - the same rule the door's HomeKit position sensor follows - with an ineligible door's row
    * degrading to the placeholder dash rather than vanishing. A UA Gate's vehicle gate is always eligible and is labeled for what it drives.

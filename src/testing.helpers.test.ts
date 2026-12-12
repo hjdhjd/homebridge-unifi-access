@@ -13,10 +13,10 @@ import type { AccessBootstrapConfig, AccessDoorConfig, OfficialApi } from "unifi
 import { ROOT_ID, buildingTopology, configRows, doorsTopology, gatePort, gatePorts, hubRecord, labeledLines, makeClientDouble, makeControllerDouble,
   makePlatformDouble, makeTestAccessory, makeTestApi, readerRecord, savesOn } from "./testing.helpers.ts";
 import { TestClock, TestMqttClient, TestMqttClientFactory, capturingLog, silentLog } from "homebridge-plugin-utils/testing";
+import { createStateStore, gateSetup } from "unifi-access";
 import type { AccessAccessory } from "./types.ts";
 import assert from "node:assert/strict";
 import { controllerIdentity } from "./policy.ts";
-import { createStateStore } from "unifi-access";
 import test from "node:test";
 
 // A broker configuration as a controller hands it to its factory: the refused local broker, the plugin's topic prefix, and a log that says nothing.
@@ -142,6 +142,33 @@ test("an override for a member no default carries lands on the record as a new m
 
   assert.equal(hub.connected_uah_id, "device1", "a member outside the agreed set is added rather than dropped");
   assert.equal(hub.name, "Test Hub", "and the members the default does carry are left where they were");
+});
+
+test("gatePort writes a gate's button setup as the rows unifi-access reads it from, beside the relay, and writes no row an arm did not name", () => {
+
+  // Each setup the controller's device definition names, read back through the library's own reader, so a builder writing a row under any other name reads as none.
+  const setups = [
+
+    { expected: { mode: "1_1" }, setup: { closeAction: "by_operator", driveway: "single" } },
+    { expected: { mode: "1_2" }, setup: { closeAction: "by_operator", driveway: "double" } },
+    { expected: { mode: "2_1" }, setup: { closeAction: "by_gate" } },
+    { expected: { buttons: 3, mode: "2_2" }, setup: { buttons: 3, closeAction: "by_user" } },
+    { expected: { mode: "not_setup" }, setup: { closeAction: "" } }
+  ];
+
+  for(const { expected, setup } of setups) {
+
+    assert.deepEqual(gateSetup(hubRecord({ device_type: "UGT", extensions: [gatePort({ doorId: "door1", port: "port1", relayKey: "output_oper1_relay", setup })] })),
+      expected, JSON.stringify(setup));
+  }
+
+  // The relay row keeps its own tag ahead of the setup rows, and a binding naming no setup carries the relay alone, or no rows at all without a relay.
+  assert.deepEqual(gatePort({ doorId: "door1", relayKey: "output_oper1_relay", setup: { buttons: "2" } })["target_config"], [
+    { config_key: "relay_key", config_tag: "device_info", config_value: "output_oper1_relay" },
+    { config_key: "manually_action_button_number", config_tag: "device_setting", config_value: "2" } ]);
+  assert.deepEqual(gatePort({ doorId: "door1", relayKey: "output_oper1_relay" })["target_config"],
+    [{ config_key: "relay_key", config_tag: "device_info", config_value: "output_oper1_relay" }]);
+  assert.equal("target_config" in gatePort({ doorId: "door1" }), false);
 });
 
 test("every call builds its own document and record, so no two callers share nested state", () => {
