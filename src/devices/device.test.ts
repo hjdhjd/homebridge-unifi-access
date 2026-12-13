@@ -616,7 +616,8 @@ test("a timer armed on a device is drained by cleanup and can never arm again af
 
   device.arm("relock-main", () => fired++, TIMER_DELAY_MS);
   assert.equal(device.isArmed("relock-main"), true, "an armed timer must be reported as armed");
-  assert.equal(harness.clock.nextDeadline, TIMER_DELAY_MS, "and it is armed on the platform's clock, which is what makes the drain below observable at all");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + TIMER_DELAY_MS,
+    "and it is armed on the platform's clock, which is what makes the drain below observable at all");
 
   // Ending the device's own lifetime is what drains the registry - the plumbing under test is that the two are composed at all, with no explicit dispose call.
   device.cleanup();

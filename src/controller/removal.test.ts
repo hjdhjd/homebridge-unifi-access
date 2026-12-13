@@ -106,7 +106,7 @@ test("an uptime pushed in seconds counts as that many seconds, to the exact mill
 
   gate.refresh({ good: true, uptimeSeconds: 120 });
 
-  assert.equal(clock.nextDeadline, 480000, "two minutes up leaves eight minutes of the window");
+  assert.equal(clock.nextDeadline, clock.monotonic() + 480000, "two minutes up leaves eight minutes of the window");
 
   clock.advance(479999);
 
@@ -126,7 +126,7 @@ test("a null uptime serves a full window", (t) => {
 
   gate.refresh({ good: true, uptimeSeconds: null });
 
-  assert.equal(clock.nextDeadline, ACCESS_REMOVAL_STABILITY_WINDOW, "the sweep waits out the whole window");
+  assert.equal(clock.nextDeadline, clock.monotonic() + ACCESS_REMOVAL_STABILITY_WINDOW, "the sweep waits out the whole window");
 
   clock.advance(ACCESS_REMOVAL_STABILITY_WINDOW - 1);
 
@@ -267,7 +267,7 @@ test("a reset leaves nothing armed: the pending removal is off the timeline at o
   clock.advance(0);
   gate.schedule({ accessory: accessory, stillGone: () => true });
 
-  assert.equal(clock.nextDeadline, 60000, "the delay stands on the timeline");
+  assert.equal(clock.nextDeadline, clock.monotonic() + 60000, "the delay stands on the timeline");
 
   gate.refresh({ good: false });
 

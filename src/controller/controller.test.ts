@@ -859,7 +859,7 @@ test("a departure with the delay on removes the accessory only once its whole de
   harness.controller.removeHomeKitDevice(departed);
 
   assert.equal(harness.logged.filter(line => line.includes("Delaying device removal")).length, 1, "a departure states the delay it is serving, once");
-  assert.equal(harness.clock.nextDeadline, DEVICE_REMOVAL_DELAY_MS, "and the removal comes due a whole delay out");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + DEVICE_REMOVAL_DELAY_MS, "and the removal comes due a whole delay out");
 
   harness.clock.advance(DEVICE_REMOVAL_DELAY_MS - 1);
 
@@ -933,7 +933,8 @@ test("an adoption during the delay clears the removal armed against its accessor
   harness.restore(adopted);
   harness.controller.removeHomeKitDevice(adopted);
 
-  assert.equal(harness.clock.nextDeadline, DEVICE_REMOVAL_DELAY_MS, "the departure must genuinely have armed something for the adoption to clear");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + DEVICE_REMOVAL_DELAY_MS,
+    "the departure must genuinely have armed something for the adoption to clear");
 
   const record = store.snapshot().devices.get("plain");
 
@@ -1723,6 +1724,9 @@ test("a login whose connect is refused on every attempt keeps retrying on the li
 
   t.after(() => shutdown.abort());
 
+  // Elapsed time is a difference of monotonic readings, so the timeline's reading is taken before the login arms its first wait.
+  const origin = clock.monotonic();
+
   // The login is started rather than awaited, because the waits it is about are only registered once it is running and nothing else would step them.
   const login = controller.login();
   const steps = await drainClock(clock);
@@ -1731,7 +1735,8 @@ test("a login whose connect is refused on every attempt keeps retrying on the li
   assert.equal(attempts, waits.length, "the run carries on through every refusal, and the scripted shutdown is what ends it");
   assert.deepEqual(clock.requested, waits, "every wait follows the refusal schedule onto its floor, the one the shutdown cut short included");
   assert.equal(steps, waits.length - 1, "one wait came due between each pair of attempts, and the one after the shutdown never did");
-  assert.equal(clock.now(), waits.slice(0, -1).reduce((total, wait) => total + wait, 0), "and the platform clock moved by exactly the waits that came due");
+  assert.equal(clock.monotonic() - origin, waits.slice(0, -1).reduce((total, wait) => total + wait, 0),
+    "and the platform clock moved by exactly the waits that came due");
   assert.deepEqual(linesAt(log.entries, "error"), ["1.2.3.4: Unable to connect to the UniFi Access controller, and will keep trying: Bad credentials."],
     "the refusal is reported once, and the shutdown that ends the run adds no line");
 });
@@ -3502,7 +3507,7 @@ test("a first connect over a long-up controller is stable at once, and its sweep
   await harness.controller.login();
 
   assert.equal(harness.controller.removals.removalStable, true, "a host up as long as the window is trusted on its first connect");
-  assert.equal(harness.clock.nextDeadline, 0, "with its sweep armed at no delay");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic(), "with its sweep armed at no delay");
   assert.equal(delayLines(harness), 0, "and the login's own pass arms no removal, so a seed keeping the sweep reddens here");
 
   harness.clock.advance(0);
@@ -3541,7 +3546,7 @@ test("a start during a controller's reboot holds what the first list omits until
 
   const remainder = ACCESS_REMOVAL_STABILITY_WINDOW - (uptimeSeconds * 1000);
 
-  assert.equal(harness.clock.nextDeadline, remainder, "the sweep comes due when the window measured from the host's boot ends");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + remainder, "the sweep comes due when the window measured from the host's boot ends");
   assert.deepEqual(harness.unregistered, [], "nothing leaves on the first list's word, the accessory recording no identity included");
   assert.equal(delayLines(harness), 0, "and no delay starts on it");
 
@@ -3578,7 +3583,7 @@ test("a controller reached with an API token alone serves a full window at every
 
   await harness.controller.login();
 
-  assert.equal(harness.clock.nextDeadline, ACCESS_REMOVAL_STABILITY_WINDOW, "the sweep waits out the whole window");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + ACCESS_REMOVAL_STABILITY_WINDOW, "the sweep waits out the whole window");
 
   harness.clock.advance(ACCESS_REMOVAL_STABILITY_WINDOW - 1);
 
@@ -3620,7 +3625,7 @@ for(const { edges, isLost, label } of [
     await settle(DISPATCH_SETTLE_TURNS);
 
     assert.equal(delayLines(harness), 1, "the departure arms its removal while the controller is stable");
-    assert.equal(harness.clock.nextDeadline, harness.clock.now() + DEVICE_REMOVAL_DELAY_MS, "and the timer stands on the timeline");
+    assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + DEVICE_REMOVAL_DELAY_MS, "and the timer stands on the timeline");
 
     monitor.connection.isHealthy = false;
     monitor.connection.isLost = isLost;
@@ -3642,7 +3647,8 @@ for(const { edges, isLost, label } of [
     monitor.connection.isLost = false;
     await monitor.drive("reconnecting", "healthy");
 
-    assert.equal(harness.clock.nextDeadline, harness.clock.now() + ACCESS_REMOVAL_STABILITY_WINDOW, "the recovery counts from now, whatever the host's uptime says");
+    assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + ACCESS_REMOVAL_STABILITY_WINDOW,
+      "the recovery counts from now, whatever the host's uptime says");
 
     harness.clock.advance(ACCESS_REMOVAL_STABILITY_WINDOW - 1);
 
@@ -3682,7 +3688,7 @@ test("a recovery ending throttled starts its window only when the throttle ends"
   monitor.connection.isHealthy = true;
   await monitor.drive("throttled", "healthy");
 
-  assert.equal(harness.clock.nextDeadline, harness.clock.now() + ACCESS_REMOVAL_STABILITY_WINDOW, "and the edge to healthy starts the window");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic() + ACCESS_REMOVAL_STABILITY_WINDOW, "and the edge to healthy starts the window");
 });
 
 // Adds are never gated, because a device a closed gate kept out of HomeKit would cost the user a device the controller plainly has.
@@ -3893,7 +3899,7 @@ test("a long-up controller stopped with an orphan, its end held and the clock ad
   const mqtt = await login();
 
   assert.equal(harness.controller.removals.removalStable, true, "the controller is past the window");
-  assert.equal(harness.clock.nextDeadline, 0, "so its sweep is armed and due");
+  assert.equal(harness.clock.nextDeadline, harness.clock.monotonic(), "so its sweep is armed and due");
 
   const release = mqtt.holdPublishes();
 

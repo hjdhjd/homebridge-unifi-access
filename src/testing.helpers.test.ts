@@ -344,7 +344,8 @@ test("the persistence of makePlatformDouble saves on the arm's api once a window
   platform.persistence.persist(kept);
   platform.persistence.persist(leaving);
 
-  assert.equal(clock.nextDeadline, ACCESSORY_SAVE_WINDOW_MS, "the first mark opens a window on the clock the arm holds, which is what an advance there reaches");
+  assert.equal(clock.nextDeadline, clock.monotonic() + ACCESSORY_SAVE_WINDOW_MS,
+    "the first mark opens a window on the clock the arm holds, which is what an advance there reaches");
 
   // The accessory leaves inside the window, the moment a save could otherwise return it to the cache once it had gone.
   platform.unregisterAccessory(leaving);
