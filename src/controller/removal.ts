@@ -91,7 +91,9 @@ export class RemovalStabilityGate {
   readonly #log: HomebridgePluginLogging;
 
   // The instant the controller entered its current continuous good state, or null when it is not good. Backdated by the controller's uptime at the first good-state
-  // entry so a long-up controller is trusted immediately.
+  // entry so a long-up controller is trusted immediately. It is a monotonic reading, as is every instant the gate compares with it: the window is time that has passed,
+  // which the wall clock cannot measure once the host's time sync sets it, and the monotonic clock is the one the gate's timers run on, so the window the sweep waits
+  // out and the window a read of the gate measures are the same.
   #stableSince: Nullable<number> = null;
 
   // Every timer the gate owns: the one-shot stability sweep as an anonymous entry, and each pending delayed removal keyed by accessory UUID. One registry is what lets
@@ -130,7 +132,7 @@ export class RemovalStabilityGate {
 
       // One instant serves the stamp, the uptime backdate, and the delay arithmetic below, so they all describe the same moment rather than drifting across separate
       // reads that could straddle a millisecond boundary and disagree.
-      const nowMs = this.#clock.now();
+      const nowMs = this.#clock.monotonic();
 
       // A null uptime is a client that read no controller document, a token alone, so its first period starts at this instant and serves a full window.
       this.#stableSince = computeStableSince({ hasStabilizedBefore: this.#hasStabilizedOnce, nowMs, uptimeMs: (facts.uptimeSeconds ?? 0) * 1000,
@@ -153,7 +155,7 @@ export class RemovalStabilityGate {
        */
       this.#timers.schedule(() => {
 
-        this.#stableSince = this.#clock.now() - ACCESS_REMOVAL_STABILITY_WINDOW;
+        this.#stableSince = this.#clock.monotonic() - ACCESS_REMOVAL_STABILITY_WINDOW;
         this.#actions.runSweep();
       }, delay);
 
@@ -172,7 +174,7 @@ export class RemovalStabilityGate {
    */
   public get removalStable(): boolean {
 
-    return isStabilityWindowElapsed({ nowMs: this.#clock.now(), stableSinceMs: this.#stableSince, windowMs: ACCESS_REMOVAL_STABILITY_WINDOW });
+    return isStabilityWindowElapsed({ nowMs: this.#clock.monotonic(), stableSinceMs: this.#stableSince, windowMs: ACCESS_REMOVAL_STABILITY_WINDOW });
   }
 
   /**

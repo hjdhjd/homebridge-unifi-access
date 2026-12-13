@@ -137,6 +137,28 @@ test("a null uptime serves a full window", (t) => {
   assert.equal(gate.removalStable, true, "and at it, removal is allowed");
 });
 
+// The window is time the controller has been good, so a host whose time sync sets its clock mid-window, as a Raspberry Pi without a clock battery does after a power
+// cut that rebooted the controller beside it, must neither open the gate on a controller still settling nor close it on one that has settled.
+test("a step of the wall clock, forward or back, moves nothing about the window", (t) => {
+
+  const { clock, controller, gate } = buildGate();
+
+  t.after(() => controller.abort());
+
+  gate.refresh({ good: true, uptimeSeconds: null });
+  clock.stepWall(ACCESS_REMOVAL_STABILITY_WINDOW * 10);
+
+  assert.equal(gate.removalStable, false, "a wall clock set forward inside the window leaves removal barred");
+
+  clock.advance(ACCESS_REMOVAL_STABILITY_WINDOW);
+
+  assert.equal(gate.removalStable, true, "the window opens the gate once it has run");
+
+  clock.stepWall(-ACCESS_REMOVAL_STABILITY_WINDOW * 20);
+
+  assert.equal(gate.removalStable, true, "and a wall clock set back does not close it again");
+});
+
 test("recovery counts from now: after the first stabilization the uptime backdate stands down", (t) => {
 
   const { clock, controller, gate, pushGood } = buildGate();
