@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## 2.2.0 (2026-12-13)
+  * **Note: this release realigns HBUA with how UniFi Access itself thinks about your doors.** Recent versions of Access are built around the door...a hub is simply what drives one or more doors, each wired to its own port. HBUA now works the same way: each door your hardware runs is its own accessory, and HBUA takes its cues from the choices you make in Access, like your gate's button setup and the Keep Locked rule. The breaking changes below follow from that realignment, and it keeps HBUA in step with Access going forward.
+  * **Note for UA Gate, UA Retrofit Hub, and Enterprise hub owners: I'd love to hear how this release works with your hardware.** I don't have any of these to test with, so please share what you see on the #unifi-access channel on the Homebridge Discord, or open an issue if you prefer...in particular, let me know if your UA Gate's side door doesn't show Locked again in HomeKit after it relocks.
+  * **Breaking change: each door of a UA Gate, UA Retrofit Hub, or Enterprise hub is now its own accessory in HomeKit.** These doors are now identified by their hub's MAC address and the port the door is connected to, so HomeKit sees each one as a new accessory...room assignments, scenes, and automations that reference them need to be set up again after the upgrade. An Enterprise hub at a single door is recreated the same way. If HBUA already showed your Enterprise hub door by door, those accessories stay as they are...only ones for ports with nothing connected go away. Feature options and MQTT topics for one of these doors now use the new identity, which HBUA shows at startup and HomeKit shows as the serial number.
+  * **Breaking change: UA Gate side doors are now their own door accessories, each with its own lock, sensors, and MQTT topics.** A side door now has the same settings in the HBUA webUI and the same MQTT topics as any other door, in place of the side door settings and `sidedoor` topics.
+  * **Behavior change: UA Gate travel time now defaults to 15 seconds instead of 5.** If your gate is quicker or slower than that, set its transition duration in the Hub section of the HBUA webUI.
+  * **Behavior change: UA Gates, UA Retrofit Hubs, and Enterprise hubs now need a username and password.** An API token alone doesn't tell HBUA which doors a hub runs, so HBUA leaves the hub out and tells you in the log until you add them.
+  * Behavior change: HBUA no longer adds a hub that UniFi Access hasn't assigned to a door, and tells you in the log when it leaves one out.
+  * New feature: Keep Locked switches for each door. Turn on the Keep Locked option in the Hub section of the HBUA webUI and HomeKit gets a switch that holds the door locked in Access...turn it off and the door goes back to its schedule. While it's on, Access refuses badge, PIN, and remote unlocks at that door, except by admins and the door's guards.
+  * New feature: wired doorbells connected to your hub now ring in HomeKit, on the door they serve.
+  * Improvement: HomeKit now shows each door's last known lock, Keep Locked, and door position when Homebridge restarts, until Access reports them, rather than assuming the door is locked and closed. A lock HomeKit has never seen shows Unknown, and MQTT reports `unknown` until Access weighs in.
+  * Improvement: UA Gate commands now follow the button setup you've chosen in Access. Two- and three-button gates open the way the Access app does, a two-button gate reverses when you tap it while it's moving, and a double driveway gate opens on the entry side.
+  * Improvement: UA Gates shown as a lock now read Locked except while they're open, and relock after their travel time. With webhooks on, a badge or PIN unlock at the gate shows up in HomeKit too. The lock delay option, which never applied to a gate, no longer appears for one.
+  * Improvement: locking a door from HomeKit now locks it right away, even when the door is on its default settings, instead of logging an error.
+  * Improvement: when a controller refuses HBUA's sign-in for a new reason, the log now tells you what changed.
+  * Housekeeping.
+
 ## 2.1.1 (2026-11-19)
   * Improvement: when a controller's TLS certificate fails verification, the settings webUI and the log now tell you what to change.
   * Fix: opening a UA Gate from HomeKit now shows Opening for the full transition duration you've set, with no brief Closed or closed notification along the way. Hubs you present as a garage door opener get the same fix. Thanks to @tdabasinskas for the detailed report.
